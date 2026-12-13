@@ -1,7 +1,7 @@
 import io
 import re
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from django.conf import settings
 from rest_framework.exceptions import ValidationError
@@ -17,6 +17,50 @@ ALLOWED_MIME_TYPES = {
 }
 
 SAFE_CHAR_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+MAX_DOCX_ENTRIES = 1000
+MAX_DOCX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
+MAX_DOCX_COMPRESSION_RATIO = 100
+MIN_RATIO_CHECK_BYTES = 256 * 1024
+
+
+def validate_docx_archive(data: bytes) -> None:
+    if not data.startswith(b"PK\x03\x04"):
+        raise ValueError("File content does not match a valid DOCX archive.")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_DOCX_ENTRIES:
+                raise ValueError("DOCX archive contains too many entries.")
+
+            names = {info.filename for info in infos}
+            if "[Content_Types].xml" not in names or not any(n.startswith("word/") for n in names):
+                raise ValueError("Uploaded archive is not a valid DOCX document.")
+            if "word/vbaProject.bin" in names:
+                raise ValueError("Macro-enabled documents are not supported.")
+
+            declared_total = 0
+            actual_total = 0
+            for info in infos:
+                if info.flag_bits & 0x1:
+                    raise ValueError("Encrypted DOCX archives are not supported.")
+                if "\\" in info.filename or info.filename.startswith("/") or ".." in PurePosixPath(info.filename).parts:
+                    raise ValueError("DOCX archive contains unsafe entry paths.")
+                declared_total += max(info.file_size, 0)
+                if declared_total > MAX_DOCX_UNCOMPRESSED_BYTES:
+                    raise ValueError("DOCX uncompressed content exceeds maximum allowed size.")
+                if info.file_size > MIN_RATIO_CHECK_BYTES and info.file_size > max(info.compress_size, 1) * MAX_DOCX_COMPRESSION_RATIO:
+                    raise ValueError("DOCX archive exceeds safe compression ratio limits.")
+                if info.is_dir():
+                    continue
+                with archive.open(info, "r") as entry:
+                    while chunk := entry.read(65536):
+                        actual_total += len(chunk)
+                        if actual_total > MAX_DOCX_UNCOMPRESSED_BYTES:
+                            raise ValueError("DOCX uncompressed content exceeds maximum allowed size.")
+            if actual_total > MIN_RATIO_CHECK_BYTES and actual_total > max(len(data), 1) * MAX_DOCX_COMPRESSION_RATIO:
+                raise ValueError("DOCX archive exceeds safe compression ratio limits.")
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:
+        raise ValueError("Uploaded DOCX file is corrupted or unreadable.") from exc
 
 
 def sanitize_filename(raw_name: str) -> str:
@@ -70,15 +114,7 @@ def _validate_signature(data: bytes, file_format: str) -> None:
             raise ValidationError({"file": "File content does not match a valid PDF document."})
         return
 
-    if not data.startswith(b"PK\x03\x04"):
-        raise ValidationError({"file": "File content does not match a valid DOCX archive."})
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            names = set(archive.namelist())
-    except zipfile.BadZipFile as exc:
-        raise ValidationError({"file": "Uploaded DOCX file is corrupted or unreadable."}) from exc
-
-    if "[Content_Types].xml" not in names or not any(n.startswith("word/") for n in names):
-        raise ValidationError({"file": "Uploaded archive is not a valid DOCX document."})
-    if "word/vbaProject.bin" in names:
-        raise ValidationError({"file": "Macro-enabled documents are not supported."})
+        validate_docx_archive(data)
+    except ValueError as exc:
+        raise ValidationError({"file": str(exc)}) from exc

@@ -7,8 +7,10 @@ from unittest.mock import MagicMock, patch
 
 import docx
 import pymupdf
+from celery.exceptions import SoftTimeLimitExceeded
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import DatabaseError
 from django.test import override_settings
 from django.urls import reverse
 from rest_framework import status
@@ -18,6 +20,7 @@ from rest_framework.test import APITestCase
 from apps.candidates.models import CandidateProfile, Certification, Education, Experience, Internship, Language, Project, Skill
 
 from .models import Resume, ResumeExtraction
+from .parser import ResumeExtractionError, extract_text
 from .storage import LocalResumeStorage, ResumeStorageError, SupabaseResumeStorage, get_resume_storage
 from .tasks import process_resume_task
 from .validators import sanitize_filename
@@ -456,3 +459,222 @@ class ResumeLibraryTests(APITestCase):
             )
             storage.delete("users/1/resumes/r.pdf")
             self.assertEqual(mock_open.call_count, 3)
+
+        # Enforce HTTPS, safe storage keys, bounded expiry, and trusted signed URL host
+        with self.assertRaises(ResumeStorageError):
+            SupabaseResumeStorage("http://example.supabase.co", "key", "bucket")
+        with self.assertRaises(ResumeStorageError):
+            storage.read("../other-bucket/secret.pdf")
+        for bad_expiry in (0, -5, 301, True):
+            with self.assertRaises(ResumeStorageError):
+                storage.create_signed_url("users/1/resumes/r.pdf", expires_in=bad_expiry)
+
+        bad_host_resp = MagicMock()
+        bad_host_resp.__enter__.return_value = bad_host_resp
+        bad_host_resp.read.return_value = json.dumps({"signedURL": "https://evil.example/steal"}).encode()
+        with patch("apps.resumes.storage.urllib.request.urlopen", return_value=bad_host_resp):
+            with self.assertRaises(ResumeStorageError):
+                storage.create_signed_url("users/1/resumes/r.pdf", expires_in=60)
+
+    def test_storage_and_deletion_consistency_on_failures(self):
+        pdf_bytes = _make_pdf_bytes()
+
+        # 1. DB failure during upload must clean up the pre-written file in storage
+        self.client.force_authenticate(user=self.user_a)
+        uploaded = SimpleUploadedFile("rollback.pdf", pdf_bytes, content_type="application/pdf")
+        with (
+            patch("apps.resumes.views.Resume.objects.create", side_effect=DatabaseError("db write failed")),
+            self.assertRaises(DatabaseError),
+        ):
+            self.client.post(self.list_url, {"file": uploaded}, format="multipart")
+        self.assertEqual(Resume.objects.count(), 0)
+        leftover_files = [p for p in Path(self.temp_dir.name).rglob("*") if p.is_file()]
+        self.assertEqual(leftover_files, [])
+
+        # Upload and parse a valid resume for deletion consistency checks
+        r_id = self._upload(self.user_a, "keep_or_delete.pdf", pdf_bytes, "application/pdf")[0].json()["id"]
+        self.assertEqual(process_resume_task(r_id), "completed")
+        stored_path = Path(self.temp_dir.name) / Resume.objects.get(pk=r_id).storage_key
+        self.assertTrue(stored_path.is_file())
+
+        # 2. DB failure during delete rolls back transaction and leaves file intact
+        with (
+            patch("apps.resumes.views.Resume.delete", side_effect=DatabaseError("db delete failed")),
+            self.captureOnCommitCallbacks(execute=True),
+            self.assertRaises(DatabaseError),
+        ):
+            self.client.delete(reverse("resume-detail", args=[r_id]))
+        self.assertTrue(Resume.objects.filter(pk=r_id).exists())
+        self.assertTrue(stored_path.is_file())
+
+        # 3. Local OSError during delete wraps into ResumeStorageError and still deletes DB record cleanly
+        with (
+            patch("pathlib.Path.unlink", side_effect=PermissionError("locked")),
+            self.assertLogs("apps.resumes.views", level="WARNING") as logs,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            del_res = self.client.delete(reverse("resume-detail", args=[r_id]))
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Resume.objects.filter(pk=r_id).exists())
+        self.assertFalse(ResumeExtraction.objects.filter(resume_id=r_id).exists())
+        self.assertTrue(any("Failed to delete stored file" in msg for msg in logs.output))
+        if stored_path.exists():
+            stored_path.unlink()
+
+        # 4. Missing stored file for an existing record returns clean 404 on download
+        r2_id = self._upload(self.user_a, "missing_blob.pdf", pdf_bytes, "application/pdf")[0].json()["id"]
+        r2_path = Path(self.temp_dir.name) / Resume.objects.get(pk=r2_id).storage_key
+        r2_path.unlink()
+        dl_res = self.client.get(reverse("resume-download", args=[r2_id]))
+        self.assertEqual(dl_res.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_malicious_file_handling_and_limits(self):
+        # 1. DOCX compression-ratio bomb rejected on upload and parser
+        bomb_buf = io.BytesIO()
+        with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("word/document.xml", "A" * 600_000)
+        bomb_res, _ = self._upload(
+            self.user_a,
+            "ratio_bomb.docx",
+            bomb_buf.getvalue(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        self.assertEqual(bomb_res.status_code, status.HTTP_400_BAD_REQUEST)
+        with self.assertRaises(ResumeExtractionError):
+            extract_text(bomb_buf.getvalue(), "docx")
+
+        # 2. DOCX exceeding 25 MB uncompressed cap rejected
+        huge_buf = io.BytesIO()
+        with zipfile.ZipFile(huge_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("word/document.xml", b"0" * (26 * 1024 * 1024))
+        huge_res, _ = self._upload(
+            self.user_a,
+            "huge.docx",
+            huge_buf.getvalue(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        self.assertEqual(huge_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. DOCX with >1000 entries and traversal entry rejected
+        many_buf = io.BytesIO()
+        with zipfile.ZipFile(many_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            for idx in range(1005):
+                zf.writestr(f"word/p{idx}.xml", "<w/>")
+        many_res, _ = self._upload(
+            self.user_a,
+            "many.docx",
+            many_buf.getvalue(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        self.assertEqual(many_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        trav_buf = io.BytesIO()
+        with zipfile.ZipFile(trav_buf, "w") as zf:
+            zf.writestr("[Content_Types].xml", "<Types/>")
+            zf.writestr("word/document.xml", "<w/>")
+            zf.writestr("../escape.xml", "bad")
+        trav_res, _ = self._upload(
+            self.user_a,
+            "trav.docx",
+            trav_buf.getvalue(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        self.assertEqual(trav_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. PDF exceeding 50 pages fails safely during processing
+        doc_many = pymupdf.open()
+        for idx in range(51):
+            page = doc_many.new_page()
+            page.insert_text((40, 40), f"Page {idx}", fontsize=10)
+        many_pdf = doc_many.tobytes()
+        doc_many.close()
+        many_pdf_id = self._upload(self.user_a, "51pages.pdf", many_pdf, "application/pdf")[0].json()["id"]
+        self.assertEqual(process_resume_task(many_pdf_id), "failed")
+        self.assertIn("50 pages", Resume.objects.get(pk=many_pdf_id).processing_error)
+
+        # 5. Encrypted PDF fails safely without exposing errors
+        enc_doc = pymupdf.open()
+        enc_doc.new_page().insert_text((40, 40), "Secret", fontsize=10)
+        enc_pdf = enc_doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="secret", owner_pw="owner")
+        enc_doc.close()
+        enc_id = self._upload(self.user_a, "locked.pdf", enc_pdf, "application/pdf")[0].json()["id"]
+        self.assertEqual(process_resume_task(enc_id), "failed")
+        self.assertIn("Encrypted", Resume.objects.get(pk=enc_id).processing_error)
+
+        # 6. Extracted text exceeding MAX_EXTRACTED_TEXT_CHARS fails safely
+        dense_doc = pymupdf.open()
+        for _ in range(25):
+            dense_doc.new_page().insert_textbox((20, 20, 575, 820), "Word " * 2500, fontsize=5)
+        dense_pdf = dense_doc.tobytes()
+        dense_doc.close()
+        dense_id = self._upload(self.user_a, "dense.pdf", dense_pdf, "application/pdf")[0].json()["id"]
+        self.assertEqual(process_resume_task(dense_id), "failed")
+        self.assertIn("maximum supported size", Resume.objects.get(pk=dense_id).processing_error)
+
+        # 7. SoftTimeLimitExceeded marks resume failed safely
+        timeout_id = self._upload(self.user_a, "slow.pdf", _make_pdf_bytes(), "application/pdf")[0].json()["id"]
+        with patch("apps.resumes.tasks.extract_text", side_effect=SoftTimeLimitExceeded()):
+            self.assertEqual(process_resume_task(timeout_id), "failed")
+        self.assertEqual(Resume.objects.get(pk=timeout_id).processing_error, "Resume processing timed out.")
+
+    def test_confirmation_cannot_bypass_selection_with_overwrite_existing(self):
+        # Empty confirmation with overwrite_existing=True cannot create a profile or bypass full_name requirement
+        resume_id = self._upload(self.user_a, "jane.pdf", _make_pdf_bytes(), "application/pdf")[0].json()["id"]
+        self.assertEqual(process_resume_task(resume_id), "completed")
+
+        no_profile_res = self.client.post(
+            reverse("resume-confirm-profile", args=[resume_id]),
+            {"personal_fields": [], "sections": ["technical_skills"], "overwrite_existing": True},
+            format="json",
+        )
+        self.assertEqual(no_profile_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(CandidateProfile.objects.filter(user=self.user_a).exists())
+
+        # Create complete existing profile and related items
+        profile = CandidateProfile.objects.create(
+            user=self.user_a,
+            full_name="Existing Candidate",
+            phone="+91 9000000001",
+            contact_email="existing@example.com",
+            city="Mumbai",
+            linkedin_url="https://linkedin.com/in/existing",
+            github_url="https://github.com/existing",
+            summary="Existing verified summary",
+        )
+        Skill.objects.create(profile=profile, name="Rust", category=Skill.CATEGORY_TECHNICAL)
+        Education.objects.create(profile=profile, institution="Existing Univ", degree="B.Sc")
+        Experience.objects.create(profile=profile, company_name="Existing Co", role_title="Senior Dev")
+
+        # overwrite_existing=True with empty field/section selection changes NOTHING
+        noop_res = self.client.post(
+            reverse("resume-confirm-profile", args=[resume_id]),
+            {"overwrite_existing": True},
+            format="json",
+        )
+        self.assertEqual(noop_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(noop_res.json()["updated_fields"], [])
+        self.assertEqual(noop_res.json()["added_counts"], {})
+
+        # Selecting ONLY city and projects with overwrite_existing=True leaves all unselected fields/sections intact
+        selective_res = self.client.post(
+            reverse("resume-confirm-profile", args=[resume_id]),
+            {"personal_fields": ["city"], "sections": ["projects"], "overwrite_existing": True},
+            format="json",
+        )
+        self.assertEqual(selective_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(selective_res.json()["updated_fields"], ["city"])
+        profile.refresh_from_db()
+        self.assertEqual(profile.city, "Bengaluru, India")
+        self.assertEqual(profile.full_name, "Existing Candidate")
+        self.assertEqual(profile.phone, "+91 9000000001")
+        self.assertEqual(profile.contact_email, "existing@example.com")
+        self.assertEqual(profile.linkedin_url, "https://linkedin.com/in/existing")
+        self.assertEqual(profile.github_url, "https://github.com/existing")
+        self.assertEqual(profile.summary, "Existing verified summary")
+        self.assertEqual(list(Skill.objects.filter(profile=profile).values_list("name", flat=True)), ["Rust"])
+        self.assertEqual(Education.objects.filter(profile=profile).count(), 1)
+        self.assertEqual(Experience.objects.filter(profile=profile).count(), 1)
+        self.assertEqual(Project.objects.filter(profile=profile).count(), 1)

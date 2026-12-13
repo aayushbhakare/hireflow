@@ -1,6 +1,7 @@
 import logging
 
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
 from django.db import transaction
 from django.utils import timezone
 
@@ -11,7 +12,14 @@ from .storage import ResumeStorageError, get_resume_storage
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True, max_retries=2, default_retry_delay=5, acks_late=True)
+@shared_task(
+    bind=True,
+    max_retries=2,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=30,
+    time_limit=45,
+)
 def process_resume_task(self, resume_id: str) -> str:
     with transaction.atomic():
         resume = Resume.objects.select_for_update().filter(pk=resume_id).first()
@@ -39,6 +47,10 @@ def process_resume_task(self, resume_id: str) -> str:
     try:
         raw_text = extract_text(file_bytes, resume.file_format)
         parsed = parse_resume_text(raw_text)
+    except SoftTimeLimitExceeded:
+        logger.warning("Resume processing timed out for resume_id=%s", resume_id)
+        _mark_failed(resume_id, "Resume processing timed out.")
+        return "failed"
     except ResumeExtractionError as exc:
         logger.info("Resume extraction failed for resume_id=%s: %s", resume_id, exc)
         _mark_failed(resume_id, str(exc)[:255])

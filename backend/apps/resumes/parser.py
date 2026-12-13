@@ -1,12 +1,15 @@
 import io
 import re
-import zipfile
 from datetime import date
 
 import docx
 import pymupdf
 
+from .validators import validate_docx_archive
+
 PARSER_VERSION = "deterministic-v1"
+MAX_PDF_PAGES = 50
+MAX_EXTRACTED_TEXT_CHARS = 250_000
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,5}\)?[\s.-]?)\d{3,5}[\s.-]?\d{4,5}(?!\d)")
@@ -150,7 +153,17 @@ def _extract_pdf_text(file_bytes: bytes) -> str:
         with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
             if doc.needs_pass:
                 raise ResumeExtractionError("Encrypted or password-protected PDF files are not supported.")
-            text = "\n".join(page.get_text("text") or "" for page in doc).strip()
+            if doc.page_count > MAX_PDF_PAGES:
+                raise ResumeExtractionError(f"PDF exceeds the maximum supported limit of {MAX_PDF_PAGES} pages.")
+            chunks: list[str] = []
+            total_chars = 0
+            for page in doc:
+                page_text = page.get_text("text") or ""
+                total_chars += len(page_text)
+                if total_chars > MAX_EXTRACTED_TEXT_CHARS:
+                    raise ResumeExtractionError("Extracted PDF text exceeds maximum supported size.")
+                chunks.append(page_text)
+            text = "\n".join(chunks).strip()
     except ResumeExtractionError:
         raise
     except Exception as exc:
@@ -163,21 +176,35 @@ def _extract_pdf_text(file_bytes: bytes) -> str:
 
 def _extract_docx_text(file_bytes: bytes) -> str:
     try:
+        validate_docx_archive(file_bytes)
+    except ValueError as exc:
+        raise ResumeExtractionError(str(exc)) from exc
+
+    try:
         document = docx.Document(io.BytesIO(file_bytes))
     except Exception as exc:
         raise ResumeExtractionError("Failed to read DOCX document.") from exc
 
     lines: list[str] = []
+    total_chars = 0
+
+    def _add_line(text: str) -> None:
+        nonlocal total_chars
+        total_chars += len(text)
+        if total_chars > MAX_EXTRACTED_TEXT_CHARS:
+            raise ResumeExtractionError("Extracted DOCX text exceeds maximum supported size.")
+        lines.append(text)
+
     for section in document.sections:
         for para in section.header.paragraphs:
             text = para.text.strip()
             if text:
-                lines.append(text)
+                _add_line(text)
 
     for para in document.paragraphs:
         text = para.text.strip()
         if text:
-            lines.append(text)
+            _add_line(text)
 
     for table in document.tables:
         for row in table.rows:
@@ -187,7 +214,7 @@ def _extract_docx_text(file_bytes: bytes) -> str:
                 if cell_text and (not seen_cells or seen_cells[-1] != cell_text):
                     seen_cells.append(cell_text)
             if seen_cells:
-                lines.append(" | ".join(seen_cells))
+                _add_line(" | ".join(seen_cells))
 
     combined = "\n".join(lines).strip()
     if not combined:
@@ -572,11 +599,11 @@ def _parse_languages(lines: list[str]) -> list[dict]:
         clean = BULLET_PREFIX_RE.sub("", raw).strip()
         for part in re.split(r"[,|;]+", clean):
             token = part.strip()
-            if not token:
+            if not token or len(token) > 150:
                 continue
             proficiency = ""
             name = token
-            match = re.match(r"^([A-Za-z ]+?)\s*(?:\(([^)]+)\)|[-–:]\s*([A-Za-z0-9 ]+))$", token)
+            match = re.match(r"^([A-Za-z]+(?: +[A-Za-z]+)*)\s*(?:\(([^)]+)\)|[-–:]\s*([A-Za-z0-9 ]+))$", token)
             if match:
                 name = match.group(1).strip()
                 hint = (match.group(2) or match.group(3) or "").strip().lower()
