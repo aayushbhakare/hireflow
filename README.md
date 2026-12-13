@@ -2,15 +2,16 @@
 
 Job discovery, fit evaluation, and application automation platform built as a modular Django monolith with isolated background and browser workers.
 
-Current status: **Phase 1 (Project Foundation & Environment Setup)**. Application features such as authentication, profiles, resume processing, matching, and portal connectors are planned for later phases.
+Current status: **Phase 3 (Resume Library & Processing)**. Includes email OTP authentication, Candidate Profile APIs, and a Resume Library with PDF/DOCX parsing, Celery background extraction, and user-confirmed profile updates.
 
 ## Stack
 
 - **Backend & API:** Python 3.13, Django 6, Django REST Framework
 - **Database:** PostgreSQL 18
 - **Background Tasks & Broker:** Celery, Redis (isolated local instance on port `6380`)
+- **Resume Parsing & Storage:** PyMuPDF, python-docx, private local storage / Supabase Storage
 - **Browser Automation:** Playwright (isolated `browser_worker/` environment)
-- **Frontend:** HTML, CSS, JavaScript (Django templates in Phase 1)
+- **Frontend:** HTML, CSS, JavaScript (Django templates)
 
 ## Repository Structure
 
@@ -28,7 +29,9 @@ HireFlow/
 ├── docs/
 │   └── SETUP.md
 ├── frontend/
-│   ├── static/css/
+│   ├── static/
+│   │   ├── css/
+│   │   └── js/
 │   ├── templates/
 │   └── README.md
 ├── scripts/
@@ -81,7 +84,7 @@ HireFlow/
    python backend/manage.py runserver
    ```
 
-   Verify `http://127.0.0.1:8000/` and `http://127.0.0.1:8000/api/health/`.
+   Verify `http://127.0.0.1:8000/`, `http://127.0.0.1:8000/resumes/`, and `http://127.0.0.1:8000/api/health/`.
 
 5. **Start isolated Redis and Celery:**
 

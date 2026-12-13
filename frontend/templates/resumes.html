@@ -1,0 +1,157 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Resume Library — HireFlow{% endblock %}
+{% block container_class %}container container--wide{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-panel" class="panel hidden">
+    <div class="auth-tabs" role="tablist">
+      <button type="button" class="btn btn-secondary active" data-auth-tab="login">Sign In</button>
+      <button type="button" class="btn btn-secondary" data-auth-tab="register">Register</button>
+      <button type="button" class="btn btn-secondary" data-auth-tab="verify">Verify Email OTP</button>
+    </div>
+
+    <form id="login-form" class="stack-form">
+      <h2>Sign in to manage resumes</h2>
+      <label>Email <input type="email" name="email" required autocomplete="email"></label>
+      <label>Password <input type="password" name="password" required autocomplete="current-password"></label>
+      <button type="submit" class="btn btn-primary">Sign In</button>
+    </form>
+
+    <form id="register-form" class="stack-form hidden">
+      <h2>Create an account</h2>
+      <label>Email <input type="email" name="email" required autocomplete="email"></label>
+      <label>Password <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
+      <button type="submit" class="btn btn-primary">Register</button>
+    </form>
+
+    <form id="verify-form" class="stack-form hidden">
+      <h2>Verify email with OTP</h2>
+      <label>Email <input type="email" name="email" required autocomplete="email"></label>
+      <label>6-digit code <input type="text" name="otp" required pattern="\d{6}" maxlength="6"></label>
+      <button type="submit" class="btn btn-primary">Verify Email</button>
+    </form>
+  </section>
+
+  <section id="library-panel" class="hidden">
+    <div class="panel header-row">
+      <div>
+        <h1>Resume Library</h1>
+        <p class="muted">Signed in as <span id="user-email"></span></p>
+      </div>
+      <button id="logout-btn" type="button" class="btn btn-secondary">Sign Out</button>
+    </div>
+
+    <section class="panel">
+      <h2>Upload Resume</h2>
+      <form id="upload-form" class="upload-grid">
+        <label>
+          Display title (optional)
+          <input type="text" name="title" maxlength="160" placeholder="e.g. Backend Python Resume">
+        </label>
+        <label>
+          Resume file (PDF or DOCX, max 5 MB)
+          <input type="file" name="file" accept=".pdf,.docx" required>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" name="is_preferred">
+          Set as preferred resume
+        </label>
+        <div>
+          <button id="upload-submit" type="submit" class="btn btn-primary">Upload Resume</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <h2>Your Resumes</h2>
+        <button id="refresh-btn" type="button" class="btn btn-secondary">Refresh</button>
+      </div>
+      <div id="resume-loading" class="muted hidden">Loading resumes...</div>
+      <div id="resume-empty" class="empty-state hidden">No resumes uploaded yet. Upload a PDF or DOCX resume above.</div>
+      <div id="resume-list" class="resume-list"></div>
+    </section>
+
+    <section id="review-panel" class="panel hidden">
+      <div class="section-header">
+        <div>
+          <h2 id="review-heading">Review Extracted Information</h2>
+          <p class="muted">Extracted values remain unverified until you explicitly confirm them to your Candidate Profile.</p>
+        </div>
+        <button id="close-review-btn" type="button" class="btn btn-secondary">Close</button>
+      </div>
+
+      <div id="review-alerts" class="review-alerts"></div>
+
+      <form id="review-form" class="stack-form">
+        <h3>Personal Information</h3>
+        <div class="form-grid">
+          <label>Full name <input type="text" name="full_name"></label>
+          <label>Contact email <input type="email" name="contact_email"></label>
+          <label>Phone <input type="text" name="phone"></label>
+          <label>Location <input type="text" name="location"></label>
+          <label>LinkedIn URL <input type="url" name="linkedin_url"></label>
+          <label>GitHub URL <input type="url" name="github_url"></label>
+        </div>
+        <label>Summary <textarea name="summary" rows="3"></textarea></label>
+
+        <h3>Skills (comma-separated)</h3>
+        <div class="form-grid">
+          <label>Technical skills <textarea name="technical_skills" rows="2"></textarea></label>
+          <label>Non-technical skills <textarea name="non_technical_skills" rows="2"></textarea></label>
+        </div>
+
+        <div id="structured-sections"></div>
+
+        <div class="action-row">
+          <button type="submit" class="btn btn-secondary">Save Reviewed Changes</button>
+        </div>
+      </form>
+
+      <hr class="divider">
+
+      <form id="confirm-form" class="stack-form">
+        <h3>Confirm Updates to Candidate Profile</h3>
+        <p class="muted">Select which reviewed sections to apply to your verified Candidate Profile.</p>
+        <div class="confirm-grid">
+          <fieldset>
+            <legend>Personal Fields</legend>
+            <label class="checkbox-row"><input type="checkbox" name="personal_fields" value="full_name" checked> Full name</label>
+            <label class="checkbox-row"><input type="checkbox" name="personal_fields" value="contact_email"> Contact email</label>
+            <label class="checkbox-row"><input type="checkbox" name="personal_fields" value="phone" checked> Phone</label>
+            <label class="checkbox-row"><input type="checkbox" name="personal_fields" value="city"> Location (city)</label>
+            <label class="checkbox-row"><input type="checkbox" name="personal_fields" value="linkedin_url"> LinkedIn URL</label>
+            <label class="checkbox-row"><input type="checkbox" name="personal_fields" value="github_url"> GitHub URL</label>
+            <label class="checkbox-row"><input type="checkbox" name="personal_fields" value="summary"> Summary</label>
+          </fieldset>
+          <fieldset>
+            <legend>Profile Sections</legend>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="education" checked> Education</label>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="technical_skills" checked> Technical skills</label>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="non_technical_skills" checked> Non-technical skills</label>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="experience" checked> Work experience</label>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="internships" checked> Internships</label>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="projects" checked> Projects</label>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="certifications" checked> Certifications</label>
+            <label class="checkbox-row"><input type="checkbox" name="sections" value="languages" checked> Languages</label>
+          </fieldset>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" name="overwrite_existing">
+          Overwrite existing non-empty personal fields in my Candidate Profile
+        </label>
+        <div>
+          <button type="submit" class="btn btn-primary">Confirm Selected to Profile</button>
+        </div>
+      </form>
+    </section>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/resumes.js' %}"></script>
+{% endblock %}

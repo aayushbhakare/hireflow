@@ -18,6 +18,7 @@ logs/
 local_settings.py
 db.sqlite3
 media/
+private_storage/
 staticfiles/
 celerybeat-schedule*
 .redis/

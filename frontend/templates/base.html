@@ -8,8 +8,18 @@
   <link rel="stylesheet" href="{% static 'css/app.css' %}">
 </head>
 <body>
-  <main class="container">
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="/">HireFlow</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="/">Home</a>
+        <a href="/resumes/">Resume Library</a>
+      </nav>
+    </div>
+  </header>
+  <main class="{% block container_class %}container{% endblock %}">
     {% block content %}{% endblock %}
   </main>
+  {% block scripts %}{% endblock %}
 </body>
 </html>

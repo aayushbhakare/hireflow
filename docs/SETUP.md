@@ -18,6 +18,8 @@ Leave `GEMINI_API_KEY`, `GROQ_API_KEY`, and `SUPABASE_*` blank until later phase
 
 For email verification and password reset OTPs in local development, leaving `EMAIL_HOST_USER` and `EMAIL_HOST_PASSWORD` blank uses Django's console email backend. Add your Gmail address and App Password in `.env` to send via Google SMTP (required in production).
 
+Uploaded resumes are stored privately under `private_storage/` locally when `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_STORAGE_BUCKET` are left blank, or in Supabase Storage when all three are configured.
+
 ## 2. PostgreSQL Database
 
 Verify your PostgreSQL server is accepting connections (for example on port `5433`), then create the dedicated role and database matching `.env`:
@@ -58,9 +60,10 @@ Start the Django server:
 python backend/manage.py runserver
 ```
 
-Endpoints available in Phase 1:
+Endpoints and pages available:
 
 - `http://127.0.0.1:8000/`
+- `http://127.0.0.1:8000/resumes/` (Resume Library UI)
 - `http://127.0.0.1:8000/api/health/`
 
 ## 4. Isolated Redis and Celery

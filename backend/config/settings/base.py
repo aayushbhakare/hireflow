@@ -32,6 +32,7 @@ INSTALLED_APPS = [
     "rest_framework",
     "apps.accounts",
     "apps.candidates",
+    "apps.resumes",
 ]
 
 MIDDLEWARE = [
@@ -112,6 +113,12 @@ STATIC_ROOT = PROJECT_ROOT / "staticfiles"
 
 MEDIA_URL = "/media/"
 MEDIA_ROOT = PROJECT_ROOT / "media"
+PRIVATE_STORAGE_ROOT = PROJECT_ROOT / "private_storage"
+
+RESUME_MAX_UPLOAD_BYTES = int(os.environ.get("RESUME_MAX_UPLOAD_BYTES") or str(5 * 1024 * 1024))
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+SUPABASE_STORAGE_BUCKET = os.environ.get("SUPABASE_STORAGE_BUCKET", "").strip()
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 

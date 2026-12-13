@@ -28,9 +28,11 @@ def health(request):
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("", TemplateView.as_view(template_name="home.html"), name="home"),
+    path("resumes/", TemplateView.as_view(template_name="resumes.html"), name="resumes-page"),
     path("api/health/", health, name="health"),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/profile/", include("apps.candidates.urls")),
+    path("api/resumes/", include("apps.resumes.urls")),
 ]
 
 if settings.DEBUG:
