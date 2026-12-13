@@ -136,7 +136,7 @@ class GeminiProvider(BaseAIProvider):
         return getattr(settings, "GEMINI_API_KEY", "").strip()
 
     def _resolve_model_id(self) -> str:
-        return getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        return getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 
     def generate(self, request: AIRequest) -> AIProviderResult:
         if not self.is_configured():

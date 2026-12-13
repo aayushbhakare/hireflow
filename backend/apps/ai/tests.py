@@ -1,11 +1,14 @@
 import io
 import json
+import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
-from django.test import override_settings
+from django.db import DatabaseError, connections
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -408,3 +411,129 @@ class CentralAIFoundationTests(APITestCase):
             self.assertEqual(res_b.status_code, status.HTTP_200_OK)
             self.assertEqual(res_b.json()["usage"]["total_requests"], 0)
             self.assertEqual(res_b.json()["recent_requests"], [])
+
+    def test_cache_isolation_expiry_cleanup_db_failures_and_fallback_validation(self):
+        tmpl = _make_template()
+        primary = MagicMock(spec=GeminiProvider)
+        primary.name = "gemini"
+        primary.model_id = "gemini-3.5-flash-lite"
+        primary.timeout = 15
+        primary.is_configured.return_value = True
+        primary.generate.return_value = AIProviderResult(
+            provider="gemini",
+            model_id="gemini-3.5-flash-lite",
+            raw_text='{"summary": "Isolated result", "score": 91, "tags": ["ok"]}',
+            input_tokens=8,
+            output_tokens=4,
+            total_tokens=12,
+        )
+
+        fallback = MagicMock(spec=GroqProvider)
+        fallback.name = "groq"
+        fallback.model_id = "llama-3.3-70b-versatile"
+        fallback.timeout = 15
+        fallback.is_configured.return_value = True
+
+        service = AIService(primary=primary, fallback=fallback, cache_ttl_seconds=600, retry_backoff_seconds=0)
+
+        # 1. User A vs User B identical inputs do not share cache
+        service.execute(template=tmpl, inputs={"text": "Shared input text"}, user=self.user_a)
+        res_b = service.execute(template=tmpl, inputs={"text": "Shared input text"}, user=self.user_b)
+        self.assertFalse(res_b.cache_hit)
+        self.assertEqual(primary.generate.call_count, 2)
+        self.assertEqual(AICacheEntry.objects.count(), 2)
+
+        # 2. Corrupted cache entry failing schema validation is discarded rather than served
+        AICacheEntry.objects.update(response_data={"invalid": "shape"})
+        res_revalidated = service.execute(template=tmpl, inputs={"text": "Shared input text"}, user=self.user_a)
+        self.assertFalse(res_revalidated.cache_hit)
+        self.assertEqual(primary.generate.call_count, 3)
+
+        # 3. Expired entries are never returned and get purged on next cache store
+        AICacheEntry.objects.update(expires_at=timezone.now() - timedelta(minutes=5))
+        res_after_exp = service.execute(template=tmpl, inputs={"text": "Brand new text"}, user=self.user_a)
+        self.assertFalse(res_after_exp.cache_hit)
+        self.assertEqual(AICacheEntry.objects.count(), 1)
+
+        # 4. Cache read and write DatabaseError degrade safely without aborting valid requests
+        with (
+            patch("apps.ai.service.AICacheEntry.objects.filter", side_effect=DatabaseError("cache read down")),
+            patch("apps.ai.service.AICacheEntry.objects.update_or_create", side_effect=DatabaseError("cache write down")),
+            self.assertLogs("apps.ai.service", level="WARNING") as logs,
+        ):
+            res_db_err = service.execute(template=tmpl, inputs={"text": "Resilient call"}, user=self.user_a)
+        self.assertEqual(res_db_err.data["score"], 91)
+        self.assertTrue(any("cache" in line.lower() for line in logs.output))
+
+        # 5. Fallback response failing schema validation raises AIValidationError identically
+        primary.generate.side_effect = AITransientError("down", category="upstream_unavailable", provider="gemini")
+        fallback.generate.return_value = AIProviderResult(
+            provider="groq",
+            model_id="llama-3.3-70b-versatile",
+            raw_text='{"summary": "Missing score"}',
+        )
+        with self.assertRaises(AIValidationError):
+            service.execute(template=tmpl, inputs={"text": "Bad fallback schema"}, user=self.user_a, use_cache=False)
+        latest = AIUsageRecord.objects.first()
+        self.assertTrue(latest.fallback_used)
+        self.assertEqual(latest.provider, "groq")
+        self.assertEqual(latest.status, AIUsageRecord.STATUS_VALIDATION_FAILED)
+
+
+class ConcurrentRateLimitTests(TransactionTestCase):
+    def test_concurrent_requests_cannot_bypass_rate_limit(self):
+        tmpl = _make_template(cacheable=False)
+
+        def slow_generate(req):
+            time.sleep(0.05)
+            return AIProviderResult(
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                raw_text='{"summary": "Concurrent ok", "score": 85, "tags": ["c"]}',
+                input_tokens=5,
+                output_tokens=5,
+                total_tokens=10,
+            )
+
+        primary = MagicMock(spec=GeminiProvider)
+        primary.name = "gemini"
+        primary.model_id = "gemini-3.5-flash-lite"
+        primary.timeout = 15
+        primary.is_configured.return_value = True
+        primary.generate.side_effect = slow_generate
+
+        fallback = MagicMock(spec=GroqProvider)
+        fallback.name = "groq"
+        fallback.model_id = "llama-3.3-70b-versatile"
+        fallback.is_configured.return_value = False
+
+        service = AIService(
+            primary=primary,
+            fallback=fallback,
+            rate_limit_per_minute=2,
+            daily_request_limit=50,
+            retry_backoff_seconds=0,
+        )
+
+        def worker(idx: int):
+            connections.close_all()
+            try:
+                return service.execute(template=tmpl, inputs={"text": f"concurrent item {idx}"})
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(worker, i) for i in range(6)]
+            results = []
+            rate_errors = 0
+            for fut in futures:
+                try:
+                    results.append(fut.result())
+                except AIRateLimitError:
+                    rate_errors += 1
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(rate_errors, 4)
+        self.assertEqual(primary.generate.call_count, 2)
+        self.assertEqual(AIUsageRecord.objects.filter(status=AIUsageRecord.STATUS_SUCCESS).count(), 2)
+        self.assertEqual(AIUsageRecord.objects.filter(status=AIUsageRecord.STATUS_RATE_LIMITED).count(), 4)

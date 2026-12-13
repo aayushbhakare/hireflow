@@ -3,12 +3,14 @@ from django.db import models
 
 
 class AIUsageRecord(models.Model):
+    STATUS_IN_FLIGHT = "in_flight"
     STATUS_SUCCESS = "success"
     STATUS_CACHED = "cached"
     STATUS_FAILED = "failed"
     STATUS_RATE_LIMITED = "rate_limited"
     STATUS_VALIDATION_FAILED = "validation_failed"
     STATUS_CHOICES = [
+        (STATUS_IN_FLIGHT, "In Flight"),
         (STATUS_SUCCESS, "Success"),
         (STATUS_CACHED, "Cached"),
         (STATUS_FAILED, "Failed"),

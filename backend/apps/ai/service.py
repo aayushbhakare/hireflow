@@ -6,6 +6,7 @@ from datetime import timedelta
 from typing import Any
 
 from django.conf import settings
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Sum
 from django.utils import timezone
 
@@ -26,7 +27,10 @@ from .validation import validate_structured_output
 
 logger = logging.getLogger(__name__)
 
+AI_QUOTA_LOCK_ID = 724901
+
 BILLABLE_STATUSES = (
+    AIUsageRecord.STATUS_IN_FLIGHT,
     AIUsageRecord.STATUS_SUCCESS,
     AIUsageRecord.STATUS_FAILED,
     AIUsageRecord.STATUS_VALIDATION_FAILED,
@@ -119,16 +123,23 @@ class AIService:
             "daily_quota_remaining": max(0, self.daily_request_limit - daily_used),
         }
 
+    @staticmethod
+    def purge_expired_cache() -> int:
+        deleted, _ = AICacheEntry.objects.filter(expires_at__lte=timezone.now()).delete()
+        return deleted
+
     def _compute_request_hash(
         self,
         template: PromptTemplate,
         system_text: str,
         user_text: str,
         *,
+        user,
         fallback_permitted: bool,
     ) -> str:
         payload = json.dumps(
             {
+                "user_id": user.id if user is not None else None,
                 "name": template.name,
                 "version": template.version,
                 "system_sha": hashlib.sha256(system_text.encode("utf-8")).hexdigest(),
@@ -144,39 +155,92 @@ class AIService:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-    def _enforce_rate_limits(self, *, user, template: PromptTemplate, request_hash: str) -> None:
-        now = timezone.now()
-        minute_count = AIUsageRecord.objects.filter(
-            status__in=BILLABLE_STATUSES,
-            created_at__gte=now - timedelta(minutes=1),
-        ).count()
-        if minute_count >= self.rate_limit_per_minute:
-            self._record_usage(
-                user=user,
-                provider="",
-                model_id="",
-                template=template,
-                request_hash=request_hash,
-                status=AIUsageRecord.STATUS_RATE_LIMITED,
-                error_category="rate_limit_per_minute",
-            )
-            raise AIRateLimitError("AI per-minute rate limit exceeded. Try again shortly.", category="rate_limit_per_minute")
+    def _try_get_cached(self, *, request_hash: str, template: PromptTemplate) -> tuple[str, str, dict[str, Any]] | None:
+        try:
+            cached = AICacheEntry.objects.filter(
+                cache_key=request_hash,
+                expires_at__gt=timezone.now(),
+            ).first()
+            if cached is None:
+                return None
+            validated = validate_structured_output(cached.response_data, template.response_schema)
+            return cached.provider, cached.model_id, validated
+        except AIValidationError:
+            logger.warning("Discarding invalid cached AI entry key=%s", request_hash[:12])
+            try:
+                AICacheEntry.objects.filter(cache_key=request_hash).delete()
+            except DatabaseError:
+                pass
+            return None
+        except DatabaseError:
+            logger.warning("AI cache lookup failed; bypassing cache for key=%s", request_hash[:12])
+            return None
 
-        daily_count = AIUsageRecord.objects.filter(
-            status__in=BILLABLE_STATUSES,
-            created_at__gte=now - timedelta(days=1),
-        ).count()
-        if daily_count >= self.daily_request_limit:
-            self._record_usage(
-                user=user,
-                provider="",
-                model_id="",
-                template=template,
-                request_hash=request_hash,
-                status=AIUsageRecord.STATUS_RATE_LIMITED,
-                error_category="daily_request_limit",
+    def _try_store_cache(
+        self,
+        *,
+        request_hash: str,
+        provider: str,
+        model_id: str,
+        template: PromptTemplate,
+        validated_data: dict[str, Any],
+    ) -> None:
+        try:
+            self.purge_expired_cache()
+            AICacheEntry.objects.update_or_create(
+                cache_key=request_hash,
+                defaults={
+                    "provider": provider,
+                    "model_id": model_id,
+                    "prompt_version": template.version,
+                    "response_data": validated_data,
+                    "expires_at": timezone.now() + timedelta(seconds=self.cache_ttl_seconds),
+                },
             )
-            raise AIRateLimitError("AI daily request budget limit reached.", category="daily_request_limit")
+        except DatabaseError:
+            logger.warning("AI cache store failed for key=%s", request_hash[:12])
+
+    def _reserve_quota_slot(self, *, user, template: PromptTemplate, request_hash: str) -> AIUsageRecord:
+        exceeded: tuple[str, str] | None = None
+        with transaction.atomic():
+            if connection.vendor == "postgresql":
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_advisory_xact_lock(%s)", [AI_QUOTA_LOCK_ID])
+
+            now = timezone.now()
+            minute_count = AIUsageRecord.objects.filter(
+                status__in=BILLABLE_STATUSES,
+                created_at__gte=now - timedelta(minutes=1),
+            ).count()
+            if minute_count >= self.rate_limit_per_minute:
+                exceeded = ("rate_limit_per_minute", "AI per-minute rate limit exceeded. Try again shortly.")
+            else:
+                daily_count = AIUsageRecord.objects.filter(
+                    status__in=BILLABLE_STATUSES,
+                    created_at__gte=now - timedelta(days=1),
+                ).count()
+                if daily_count >= self.daily_request_limit:
+                    exceeded = ("daily_request_limit", "AI daily request budget limit reached.")
+                else:
+                    return AIUsageRecord.objects.create(
+                        user=user,
+                        task_type=template.name,
+                        prompt_version=template.version,
+                        request_hash=request_hash,
+                        status=AIUsageRecord.STATUS_IN_FLIGHT,
+                    )
+
+        category, message = exceeded
+        self._record_usage(
+            user=user,
+            provider="",
+            model_id="",
+            template=template,
+            request_hash=request_hash,
+            status=AIUsageRecord.STATUS_RATE_LIMITED,
+            error_category=category,
+        )
+        raise AIRateLimitError(message, category=category)
 
     def _record_usage(
         self,
@@ -187,6 +251,7 @@ class AIService:
         template: PromptTemplate,
         request_hash: str,
         status: str,
+        slot: AIUsageRecord | None = None,
         cache_hit: bool = False,
         fallback_used: bool = False,
         attempts: int = 1,
@@ -196,24 +261,33 @@ class AIService:
         latency_ms: int = 0,
         error_category: str = "",
     ) -> None:
+        fields = {
+            "provider": provider,
+            "model_id": model_id,
+            "status": status,
+            "cache_hit": cache_hit,
+            "fallback_used": fallback_used,
+            "attempts": attempts,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "latency_ms": latency_ms,
+            "error_category": error_category[:48],
+        }
         # Log metadata only; never log prompts, personal fields, responses, or API keys.
-        AIUsageRecord.objects.create(
-            user=user,
-            provider=provider,
-            model_id=model_id,
-            task_type=template.name,
-            prompt_version=template.version,
-            request_hash=request_hash,
-            status=status,
-            cache_hit=cache_hit,
-            fallback_used=fallback_used,
-            attempts=attempts,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=total_tokens,
-            latency_ms=latency_ms,
-            error_category=error_category[:48],
-        )
+        if slot is not None:
+            for k, v in fields.items():
+                setattr(slot, k, v)
+            slot.save(update_fields=list(fields.keys()))
+        else:
+            AIUsageRecord.objects.create(
+                user=user,
+                task_type=template.name,
+                prompt_version=template.version,
+                request_hash=request_hash,
+                **fields,
+            )
+
         if status in {AIUsageRecord.STATUS_SUCCESS, AIUsageRecord.STATUS_CACHED}:
             logger.info(
                 "AI request completed task=%s version=%s provider=%s model=%s status=%s cache_hit=%s fallback=%s tokens=%s latency_ms=%s",
@@ -272,20 +346,19 @@ class AIService:
             template,
             system_text,
             user_text,
+            user=user,
             fallback_permitted=fallback_permitted,
         )
 
         cache_enabled = template.cacheable if use_cache is None else bool(use_cache and template.cacheable)
         if cache_enabled and self.cache_ttl_seconds > 0:
-            cached = AICacheEntry.objects.filter(
-                cache_key=request_hash,
-                expires_at__gt=timezone.now(),
-            ).first()
+            cached = self._try_get_cached(request_hash=request_hash, template=template)
             if cached is not None:
+                c_provider, c_model, c_data = cached
                 self._record_usage(
                     user=user,
-                    provider=cached.provider,
-                    model_id=cached.model_id,
+                    provider=c_provider,
+                    model_id=c_model,
                     template=template,
                     request_hash=request_hash,
                     status=AIUsageRecord.STATUS_CACHED,
@@ -294,14 +367,15 @@ class AIService:
                 return AIResponse(
                     task_type=template.name,
                     prompt_version=template.version,
-                    provider=cached.provider,
-                    model_id=cached.model_id,
-                    data=cached.response_data,
+                    provider=c_provider,
+                    model_id=c_model,
+                    data=c_data,
                     cache_hit=True,
                     attempts=0,
                 )
 
-        self._enforce_rate_limits(user=user, template=template, request_hash=request_hash)
+        slot = self._reserve_quota_slot(user=user, template=template, request_hash=request_hash)
+        finalized = False
 
         ai_request = AIRequest(
             task_type=template.name,
@@ -319,162 +393,190 @@ class AIService:
         provider_result = None
         last_error: AIServiceError | None = None
 
-        if self.primary.is_configured():
-            try:
-                provider_result, attempts = self._invoke_with_retries(self.primary, ai_request)
-                total_attempts += attempts
-            except AIValidationError as exc:
-                total_attempts += 1
-                latency_ms = int((time.monotonic() - started_at) * 1000)
-                self._record_usage(
-                    user=user,
-                    provider=self.primary.name,
-                    model_id=self.primary.model_id,
-                    template=template,
-                    request_hash=request_hash,
-                    status=AIUsageRecord.STATUS_VALIDATION_FAILED,
-                    attempts=total_attempts,
-                    latency_ms=latency_ms,
-                    error_category=exc.category,
-                )
-                raise
-            except AIPermanentError as exc:
-                total_attempts += 1
-                latency_ms = int((time.monotonic() - started_at) * 1000)
-                self._record_usage(
-                    user=user,
-                    provider=self.primary.name,
-                    model_id=self.primary.model_id,
-                    template=template,
-                    request_hash=request_hash,
-                    status=AIUsageRecord.STATUS_FAILED,
-                    attempts=total_attempts,
-                    latency_ms=latency_ms,
-                    error_category=exc.category,
-                )
-                raise
-            except (AITransientError, AIProviderUnavailableError) as exc:
-                total_attempts += self.max_retries + 1 if isinstance(exc, AITransientError) else 1
-                last_error = exc
-        else:
-            last_error = AIProviderUnavailableError(
-                "Gemini provider is not configured.",
-                category="provider_unconfigured",
-                provider=self.primary.name,
-            )
-
-        if provider_result is None and last_error is not None:
-            if not fallback_permitted or not self.fallback.is_configured():
-                latency_ms = int((time.monotonic() - started_at) * 1000)
-                self._record_usage(
-                    user=user,
-                    provider=last_error.provider or self.primary.name,
-                    model_id=self.primary.model_id if self.primary.is_configured() else "",
-                    template=template,
-                    request_hash=request_hash,
-                    status=AIUsageRecord.STATUS_FAILED,
-                    attempts=total_attempts,
-                    latency_ms=latency_ms,
-                    error_category=last_error.category,
-                )
-                raise last_error
-
-            fallback_used = True
-            try:
-                provider_result, fb_attempts = self._invoke_with_retries(self.fallback, ai_request)
-                total_attempts += fb_attempts
-            except AIValidationError as exc:
-                total_attempts += 1
-                latency_ms = int((time.monotonic() - started_at) * 1000)
-                self._record_usage(
-                    user=user,
-                    provider=self.fallback.name,
-                    model_id=self.fallback.model_id,
-                    template=template,
-                    request_hash=request_hash,
-                    status=AIUsageRecord.STATUS_VALIDATION_FAILED,
-                    fallback_used=True,
-                    attempts=total_attempts,
-                    latency_ms=latency_ms,
-                    error_category=exc.category,
-                )
-                raise
-            except AIServiceError as exc:
-                total_attempts += 1 if isinstance(exc, AIPermanentError) else (self.max_retries + 1)
-                latency_ms = int((time.monotonic() - started_at) * 1000)
-                self._record_usage(
-                    user=user,
-                    provider=self.fallback.name,
-                    model_id=self.fallback.model_id,
-                    template=template,
-                    request_hash=request_hash,
-                    status=AIUsageRecord.STATUS_FAILED,
-                    fallback_used=True,
-                    attempts=total_attempts,
-                    latency_ms=latency_ms,
-                    error_category=exc.category,
-                )
-                raise
-
-        latency_ms = int((time.monotonic() - started_at) * 1000)
         try:
-            validated_data = validate_structured_output(provider_result.raw_text, template.response_schema)
-        except AIValidationError as exc:
+            if self.primary.is_configured():
+                try:
+                    provider_result, attempts = self._invoke_with_retries(self.primary, ai_request)
+                    total_attempts += attempts
+                except AIValidationError as exc:
+                    total_attempts += 1
+                    latency_ms = int((time.monotonic() - started_at) * 1000)
+                    self._record_usage(
+                        user=user,
+                        provider=self.primary.name,
+                        model_id=self.primary.model_id,
+                        template=template,
+                        request_hash=request_hash,
+                        status=AIUsageRecord.STATUS_VALIDATION_FAILED,
+                        slot=slot,
+                        attempts=total_attempts,
+                        latency_ms=latency_ms,
+                        error_category=exc.category,
+                    )
+                    finalized = True
+                    raise
+                except AIPermanentError as exc:
+                    total_attempts += 1
+                    latency_ms = int((time.monotonic() - started_at) * 1000)
+                    self._record_usage(
+                        user=user,
+                        provider=self.primary.name,
+                        model_id=self.primary.model_id,
+                        template=template,
+                        request_hash=request_hash,
+                        status=AIUsageRecord.STATUS_FAILED,
+                        slot=slot,
+                        attempts=total_attempts,
+                        latency_ms=latency_ms,
+                        error_category=exc.category,
+                    )
+                    finalized = True
+                    raise
+                except (AITransientError, AIProviderUnavailableError) as exc:
+                    total_attempts += self.max_retries + 1 if isinstance(exc, AITransientError) else 1
+                    last_error = exc
+            else:
+                last_error = AIProviderUnavailableError(
+                    "Gemini provider is not configured.",
+                    category="provider_unconfigured",
+                    provider=self.primary.name,
+                )
+
+            if provider_result is None and last_error is not None:
+                if not fallback_permitted or not self.fallback.is_configured():
+                    latency_ms = int((time.monotonic() - started_at) * 1000)
+                    self._record_usage(
+                        user=user,
+                        provider=last_error.provider or self.primary.name,
+                        model_id=self.primary.model_id if self.primary.is_configured() else "",
+                        template=template,
+                        request_hash=request_hash,
+                        status=AIUsageRecord.STATUS_FAILED,
+                        slot=slot,
+                        attempts=total_attempts,
+                        latency_ms=latency_ms,
+                        error_category=last_error.category,
+                    )
+                    finalized = True
+                    raise last_error
+
+                fallback_used = True
+                try:
+                    provider_result, fb_attempts = self._invoke_with_retries(self.fallback, ai_request)
+                    total_attempts += fb_attempts
+                except AIValidationError as exc:
+                    total_attempts += 1
+                    latency_ms = int((time.monotonic() - started_at) * 1000)
+                    self._record_usage(
+                        user=user,
+                        provider=self.fallback.name,
+                        model_id=self.fallback.model_id,
+                        template=template,
+                        request_hash=request_hash,
+                        status=AIUsageRecord.STATUS_VALIDATION_FAILED,
+                        slot=slot,
+                        fallback_used=True,
+                        attempts=total_attempts,
+                        latency_ms=latency_ms,
+                        error_category=exc.category,
+                    )
+                    finalized = True
+                    raise
+                except AIServiceError as exc:
+                    total_attempts += 1 if isinstance(exc, AIPermanentError) else (self.max_retries + 1)
+                    latency_ms = int((time.monotonic() - started_at) * 1000)
+                    self._record_usage(
+                        user=user,
+                        provider=self.fallback.name,
+                        model_id=self.fallback.model_id,
+                        template=template,
+                        request_hash=request_hash,
+                        status=AIUsageRecord.STATUS_FAILED,
+                        slot=slot,
+                        fallback_used=True,
+                        attempts=total_attempts,
+                        latency_ms=latency_ms,
+                        error_category=exc.category,
+                    )
+                    finalized = True
+                    raise
+
+            latency_ms = int((time.monotonic() - started_at) * 1000)
+            try:
+                validated_data = validate_structured_output(provider_result.raw_text, template.response_schema)
+            except AIValidationError as exc:
+                self._record_usage(
+                    user=user,
+                    provider=provider_result.provider,
+                    model_id=provider_result.model_id,
+                    template=template,
+                    request_hash=request_hash,
+                    status=AIUsageRecord.STATUS_VALIDATION_FAILED,
+                    slot=slot,
+                    fallback_used=fallback_used,
+                    attempts=total_attempts,
+                    input_tokens=provider_result.input_tokens,
+                    output_tokens=provider_result.output_tokens,
+                    total_tokens=provider_result.total_tokens,
+                    latency_ms=latency_ms,
+                    error_category=exc.category,
+                )
+                finalized = True
+                raise
+
+            if cache_enabled and self.cache_ttl_seconds > 0:
+                self._try_store_cache(
+                    request_hash=request_hash,
+                    provider=provider_result.provider,
+                    model_id=provider_result.model_id,
+                    template=template,
+                    validated_data=validated_data,
+                )
+
             self._record_usage(
                 user=user,
                 provider=provider_result.provider,
                 model_id=provider_result.model_id,
                 template=template,
                 request_hash=request_hash,
-                status=AIUsageRecord.STATUS_VALIDATION_FAILED,
+                status=AIUsageRecord.STATUS_SUCCESS,
+                slot=slot,
                 fallback_used=fallback_used,
                 attempts=total_attempts,
                 input_tokens=provider_result.input_tokens,
                 output_tokens=provider_result.output_tokens,
                 total_tokens=provider_result.total_tokens,
                 latency_ms=latency_ms,
-                error_category=exc.category,
             )
-            raise
+            finalized = True
 
-        if cache_enabled and self.cache_ttl_seconds > 0:
-            AICacheEntry.objects.update_or_create(
-                cache_key=request_hash,
-                defaults={
-                    "provider": provider_result.provider,
-                    "model_id": provider_result.model_id,
-                    "prompt_version": template.version,
-                    "response_data": validated_data,
-                    "expires_at": timezone.now() + timedelta(seconds=self.cache_ttl_seconds),
-                },
+            return AIResponse(
+                task_type=template.name,
+                prompt_version=template.version,
+                provider=provider_result.provider,
+                model_id=provider_result.model_id,
+                data=validated_data,
+                cache_hit=False,
+                fallback_used=fallback_used,
+                attempts=total_attempts,
+                input_tokens=provider_result.input_tokens,
+                output_tokens=provider_result.output_tokens,
+                total_tokens=provider_result.total_tokens,
+                latency_ms=latency_ms,
             )
-
-        self._record_usage(
-            user=user,
-            provider=provider_result.provider,
-            model_id=provider_result.model_id,
-            template=template,
-            request_hash=request_hash,
-            status=AIUsageRecord.STATUS_SUCCESS,
-            fallback_used=fallback_used,
-            attempts=total_attempts,
-            input_tokens=provider_result.input_tokens,
-            output_tokens=provider_result.output_tokens,
-            total_tokens=provider_result.total_tokens,
-            latency_ms=latency_ms,
-        )
-
-        return AIResponse(
-            task_type=template.name,
-            prompt_version=template.version,
-            provider=provider_result.provider,
-            model_id=provider_result.model_id,
-            data=validated_data,
-            cache_hit=False,
-            fallback_used=fallback_used,
-            attempts=total_attempts,
-            input_tokens=provider_result.input_tokens,
-            output_tokens=provider_result.output_tokens,
-            total_tokens=provider_result.total_tokens,
-            latency_ms=latency_ms,
-        )
+        finally:
+            if not finalized:
+                latency_ms = int((time.monotonic() - started_at) * 1000)
+                self._record_usage(
+                    user=user,
+                    provider="",
+                    model_id="",
+                    template=template,
+                    request_hash=request_hash,
+                    status=AIUsageRecord.STATUS_FAILED,
+                    slot=slot,
+                    fallback_used=fallback_used,
+                    attempts=max(1, total_attempts),
+                    latency_ms=latency_ms,
+                    error_category="unexpected_error",
+                )
