@@ -1,0 +1,99 @@
+# Local Development Setup
+
+## Prerequisites
+
+- Python 3.13
+- PostgreSQL 18 (local instance running on port `5433` or your configured port)
+- Redis (`redis-server` and `redis-cli` installed)
+
+## 1. Environment File
+
+Copy `.env.example` to `.env` and fill in `DJANGO_SECRET_KEY`, `POSTGRES_PASSWORD`, and `POSTGRES_PORT`:
+
+```bash
+cp .env.example .env
+```
+
+Leave `GEMINI_API_KEY`, `GROQ_API_KEY`, and `SUPABASE_*` blank until later phases require them.
+
+## 2. PostgreSQL Database
+
+Verify your PostgreSQL server is accepting connections (for example on port `5433`), then create the dedicated role and database matching `.env`:
+
+```sql
+CREATE ROLE hireflow WITH LOGIN CREATEDB PASSWORD 'change-me-locally';
+CREATE DATABASE hireflow_db OWNER hireflow;
+REVOKE ALL ON DATABASE hireflow_db FROM PUBLIC;
+```
+
+`CREATEDB` is granted locally only so `python backend/manage.py test` can create and tear down its temporary `test_hireflow_db` database. Use `NOCREATEDB` for non-test / production database roles.
+
+Check connectivity:
+
+```bash
+psql -h 127.0.0.1 -p 5433 -U hireflow -d hireflow_db -c "SELECT current_database();"
+```
+
+## 3. Backend Virtual Environment
+
+```bash
+python3.13 -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements.txt
+```
+
+Apply initial migrations and run checks:
+
+```bash
+python backend/manage.py check
+python backend/manage.py migrate
+python backend/manage.py test
+```
+
+Start the Django server:
+
+```bash
+python backend/manage.py runserver
+```
+
+Endpoints available in Phase 1:
+
+- `http://127.0.0.1:8000/`
+- `http://127.0.0.1:8000/api/health/`
+
+## 4. Isolated Redis and Celery
+
+HireFlow runs its own Redis instance on `127.0.0.1:6380` via `scripts/redis.conf` (keeping runtime files in `.redis/` and avoiding conflicts with a global `6379` Redis service).
+
+Start Redis in the background and check connectivity:
+
+```bash
+./scripts/start_redis.sh --daemonize yes
+redis-cli -p 6380 ping
+```
+
+Start a Celery worker from the repository root (with `.venv` activated):
+
+```bash
+celery --workdir backend -A config worker -l info
+```
+
+To stop the isolated Redis instance later:
+
+```bash
+redis-cli -p 6380 shutdown
+```
+
+For non-local deployments, enable Redis authentication (`requirepass`/ACLs) and TLS (`rediss://`).
+
+## 5. Browser Worker (Playwright)
+
+Playwright runs in its own virtual environment separate from the Django backend:
+
+```bash
+python3.13 -m venv browser_worker/.venv
+source browser_worker/.venv/bin/activate
+pip install -r browser_worker/requirements.txt
+playwright install chromium
+python browser_worker/verify_setup.py
+```

@@ -1,0 +1,37 @@
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# Django, Celery, and local Redis runtime files
+*.log
+logs/
+local_settings.py
+db.sqlite3
+media/
+staticfiles/
+celerybeat-schedule*
+.redis/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Browser automation artifacts and session state
+playwright-report/
+test-results/
+browser_worker/.auth/
+browser_worker/.sessions/
+browser_worker/profiles/

@@ -1,0 +1,109 @@
+# HireFlow
+
+Job discovery, fit evaluation, and application automation platform built as a modular Django monolith with isolated background and browser workers.
+
+Current status: **Phase 1 (Project Foundation & Environment Setup)**. Application features such as authentication, profiles, resume processing, matching, and portal connectors are planned for later phases.
+
+## Stack
+
+- **Backend & API:** Python 3.13, Django 6, Django REST Framework
+- **Database:** PostgreSQL 18
+- **Background Tasks & Broker:** Celery, Redis (isolated local instance on port `6380`)
+- **Browser Automation:** Playwright (isolated `browser_worker/` environment)
+- **Frontend:** HTML, CSS, JavaScript (Django templates in Phase 1)
+
+## Repository Structure
+
+```text
+HireFlow/
+├── backend/
+│   ├── apps/               # Future domain apps
+│   ├── config/             # Django settings, URLs, Celery app, ASGI/WSGI
+│   ├── manage.py
+│   └── requirements.txt
+├── browser_worker/
+│   ├── README.md
+│   ├── requirements.txt
+│   └── verify_setup.py
+├── docs/
+│   └── SETUP.md
+├── frontend/
+│   ├── static/css/
+│   ├── templates/
+│   └── README.md
+├── scripts/
+│   ├── redis.conf
+│   └── start_redis.sh
+├── .env.example
+├── .gitignore
+├── README.md
+└── requirements.txt
+```
+
+## Prerequisites
+
+- Python 3.13
+- PostgreSQL 18 (configured in `.env`; local dev uses port `5433`)
+- Redis (`redis-server` and `redis-cli` on `PATH`)
+
+## Quick Start
+
+1. **Configure environment variables:**
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   Set `DJANGO_SECRET_KEY`, `POSTGRES_PORT`, and `POSTGRES_PASSWORD` in `.env`.
+
+2. **Create the PostgreSQL role and database (`hireflow_db`):**
+
+   ```sql
+   CREATE ROLE hireflow WITH LOGIN CREATEDB PASSWORD 'change-me-locally';
+   CREATE DATABASE hireflow_db OWNER hireflow;
+   REVOKE ALL ON DATABASE hireflow_db FROM PUBLIC;
+   ```
+
+3. **Install backend dependencies and run migrations:**
+
+   ```bash
+   python3.13 -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   python backend/manage.py check
+   python backend/manage.py migrate
+   python backend/manage.py test
+   ```
+
+4. **Start Django:**
+
+   ```bash
+   python backend/manage.py runserver
+   ```
+
+   Verify `http://127.0.0.1:8000/` and `http://127.0.0.1:8000/api/health/`.
+
+5. **Start isolated Redis and Celery:**
+
+   ```bash
+   ./scripts/start_redis.sh --daemonize yes
+   redis-cli -p 6380 ping
+   celery --workdir backend -A config worker -l info
+   ```
+
+6. **Set up the isolated browser worker:**
+
+   ```bash
+   python3.13 -m venv browser_worker/.venv
+   source browser_worker/.venv/bin/activate
+   pip install -r browser_worker/requirements.txt
+   playwright install chromium
+   python browser_worker/verify_setup.py
+   ```
+
+## Troubleshooting
+
+- **PostgreSQL port mismatch:** Update `POSTGRES_PORT` in `.env` to match your local PostgreSQL instance.
+- **Redis startup fails on default port `6379`:** Use `./scripts/start_redis.sh --daemonize yes`, which binds an isolated Redis instance on `127.0.0.1:6380`.
+
+See [docs/SETUP.md](docs/SETUP.md) for detailed configuration and troubleshooting notes.
