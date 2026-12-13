@@ -28,6 +28,7 @@ class FoundationTests(TestCase):
             ("/resumes/", "/static/js/resumes.js"),
             ("/preferences/", "/static/js/preferences.js"),
             ("/portals/", "/static/js/portals.js"),
+            ("/ai/", "/static/js/ai.js"),
         ]
         for url, script in pages:
             res = self.client.get(url)

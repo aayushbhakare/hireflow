@@ -74,6 +74,7 @@ Endpoints and pages available:
 - `http://127.0.0.1:8000/resumes/` (Resume Library)
 - `http://127.0.0.1:8000/preferences/` (Job Preferences)
 - `http://127.0.0.1:8000/portals/` (Portal Connections)
+- `http://127.0.0.1:8000/ai/` (Central AI Provider Status & Usage)
 - `http://127.0.0.1:8000/api/health/`
 
 ## 4. Isolated Redis and Celery

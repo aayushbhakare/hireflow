@@ -2,7 +2,7 @@
 
 Job discovery, fit evaluation, and application automation platform built as a modular Django monolith with isolated background and browser workers.
 
-Current status: **Phase 4 (Job Preferences, Portal Connections & Frontend)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing, Job Preferences with exclusion/location filters, encrypted Portal Connection management, and a unified SaaS web UI.
+Current status: **Phase 5 (Central AI Foundation)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing, Job Preferences, encrypted Portal Connection management, and a centralized Gemini/Groq AI service with structured output validation, rate limits, caching, and usage monitoring.
 
 ## Stack
 
@@ -84,7 +84,7 @@ HireFlow/
    python backend/manage.py runserver
    ```
 
-   Verify `http://127.0.0.1:8000/` (Overview), `/login/`, `/profile/`, `/resumes/`, `/preferences/`, `/portals/`, and `/api/health/`.
+   Verify `http://127.0.0.1:8000/` (Overview), `/login/`, `/profile/`, `/resumes/`, `/preferences/`, `/portals/`, `/ai/`, and `/api/health/`.
 
 5. **Start isolated Redis and Celery:**
 

@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}AI Providers — HireFlow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-gate" class="panel hidden">
+    <h1 class="page-title">Sign in required</h1>
+    <p class="page-subtitle">Please sign in to view AI provider availability and usage metrics.</p>
+    <div class="action-row" style="margin-top: 1rem;">
+      <a href="/login/?next=/ai/" class="btn btn-primary">Sign In</a>
+      <a href="/register/" class="btn btn-secondary">Create Account</a>
+    </div>
+  </section>
+
+  <section id="ai-workspace" class="hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Central AI Foundation</h1>
+        <p class="page-subtitle">
+          Read-only view of configured AI providers, active policies, and usage budgets. API keys remain backend-only and are never displayed or logged.
+        </p>
+      </div>
+      <button id="refresh-ai-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+    </div>
+
+    <div id="ai-warning-banner" class="banner banner--warning hidden">
+      No AI API keys are currently configured. Set <code>GEMINI_API_KEY</code> or <code>GROQ_API_KEY</code> in your local environment file to enable live provider calls.
+    </div>
+
+    <div class="portal-grid" style="margin-bottom: 1.25rem;">
+      <article class="portal-card">
+        <div class="resume-card-top">
+          <div>
+            <div class="resume-title">Gemini (Primary Provider)</div>
+            <div id="ai-gemini-model" class="muted">Model: —</div>
+          </div>
+          <span id="ai-gemini-badge" class="badge">Checking...</span>
+        </div>
+        <div class="muted">Used first for supported structured AI tasks with bounded retries on transient errors.</div>
+      </article>
+
+      <article class="portal-card">
+        <div class="resume-card-top">
+          <div>
+            <div class="resume-title">Groq (Fallback Provider)</div>
+            <div id="ai-groq-model" class="muted">Model: —</div>
+          </div>
+          <span id="ai-groq-badge" class="badge">Checking...</span>
+        </div>
+        <div class="muted">Used only on eligible transient failures or primary unavailability when fallback is allowed.</div>
+      </article>
+    </div>
+
+    <div class="summary-grid">
+      <div class="stat-card">
+        <span class="stat-label">Requests Logged</span>
+        <span id="ai-total-requests" class="stat-value">0</span>
+        <span id="ai-cache-hits" class="stat-meta">0 cache hits</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Tokens Measured</span>
+        <span id="ai-total-tokens" class="stat-value">0</span>
+        <span id="ai-token-breakdown" class="stat-meta">0 in · 0 out</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Fallbacks / Failures</span>
+        <span id="ai-fallbacks" class="stat-value">0</span>
+        <span id="ai-failures" class="stat-meta">0 failed</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Remaining Quota</span>
+        <span id="ai-quota-daily" class="stat-value">—</span>
+        <span id="ai-quota-minute" class="stat-meta">Per-minute: —</span>
+      </div>
+    </div>
+
+    <section class="panel">
+      <h2>Runtime Policies</h2>
+      <div id="ai-policies-grid" class="summary-grid" style="margin-bottom: 0;"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Recent Request Metadata</h2>
+      <p class="muted" style="margin-top: 0;">Only non-sensitive task metadata is recorded; prompts, API keys, and responses are excluded.</p>
+      <div id="ai-usage-empty" class="empty-state hidden">No AI requests have been recorded yet.</div>
+      <div id="ai-usage-table-wrap" class="table-wrap hidden">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Task</th>
+              <th>Version</th>
+              <th>Provider</th>
+              <th>Model</th>
+              <th>Status</th>
+              <th>Tokens</th>
+              <th>Latency</th>
+            </tr>
+          </thead>
+          <tbody id="ai-usage-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/ai.js' %}"></script>
+{% endblock %}
