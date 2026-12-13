@@ -16,6 +16,8 @@ cp .env.example .env
 
 Leave `GEMINI_API_KEY`, `GROQ_API_KEY`, and `SUPABASE_*` blank until later phases require them.
 
+For email verification and password reset OTPs in local development, leaving `EMAIL_HOST_USER` and `EMAIL_HOST_PASSWORD` blank uses Django's console email backend. Add your Gmail address and App Password in `.env` to send via Google SMTP (required in production).
+
 ## 2. PostgreSQL Database
 
 Verify your PostgreSQL server is accepting connections (for example on port `5433`), then create the dedicated role and database matching `.env`:
