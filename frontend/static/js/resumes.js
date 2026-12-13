@@ -1,6 +1,8 @@
 "use strict";
 
 (function () {
+  const { apiFetch, showBanner, clearBanner, el, confirmModal, promptModal, initSession } = window.HireFlow;
+
   const state = {
     activeResumeId: null,
     activeReviewedData: null,
@@ -27,56 +29,6 @@
   const reviewAlertsEl = document.getElementById("review-alerts");
   const structuredSectionsEl = document.getElementById("structured-sections");
 
-  function getCookie(name) {
-    const match = document.cookie.match(new RegExp("(?:^|; )" + name + "=([^;]*)"));
-    return match ? decodeURIComponent(match[1]) : "";
-  }
-
-  async function ensureCsrfCookie() {
-    if (!getCookie("csrftoken")) {
-      await fetch("/api/auth/csrf/", { credentials: "same-origin" });
-    }
-    return getCookie("csrftoken");
-  }
-
-  async function apiFetch(url, options = {}) {
-    const method = (options.method || "GET").toUpperCase();
-    const headers = new Headers(options.headers || {});
-    if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
-      headers.set("X-CSRFToken", await ensureCsrfCookie());
-    }
-    const response = await fetch(url, { ...options, headers, credentials: "same-origin" });
-    const contentType = response.headers.get("content-type") || "";
-    const payload = contentType.includes("application/json") ? await response.json() : null;
-    if (!response.ok) {
-      const detail = payload ? extractErrorMessage(payload) : `Request failed (${response.status})`;
-      const error = new Error(detail);
-      error.status = response.status;
-      throw error;
-    }
-    return payload;
-  }
-
-  function extractErrorMessage(payload) {
-    if (typeof payload.detail === "string") return payload.detail;
-    const parts = [];
-    for (const [key, val] of Object.entries(payload)) {
-      if (Array.isArray(val)) parts.push(`${key}: ${val.join(", ")}`);
-      else if (typeof val === "string") parts.push(`${key}: ${val}`);
-    }
-    return parts.join(" | ") || "Validation error.";
-  }
-
-  function showBanner(message, kind = "info") {
-    banner.textContent = message;
-    banner.className = `banner banner--${kind}`;
-  }
-
-  function clearBanner() {
-    banner.className = "banner hidden";
-    banner.textContent = "";
-  }
-
   function switchAuthTab(tabName) {
     document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.authTab === tabName);
@@ -88,19 +40,19 @@
 
   async function checkSession() {
     try {
-      const me = await apiFetch("/api/auth/me/");
-      userEmailEl.textContent = me.email;
-      authPanel.classList.add("hidden");
-      libraryPanel.classList.remove("hidden");
-      await loadResumes();
-    } catch (err) {
-      if (err.status === 401 || err.status === 403) {
+      const me = await initSession();
+      if (!me) {
         authPanel.classList.remove("hidden");
         libraryPanel.classList.add("hidden");
         stopPolling();
         return;
       }
-      showBanner(err.message, "error");
+      userEmailEl.textContent = `Account: ${me.email}`;
+      authPanel.classList.add("hidden");
+      libraryPanel.classList.remove("hidden");
+      await loadResumes();
+    } catch (err) {
+      showBanner(banner, err.message, "error");
     }
   }
 
@@ -139,19 +91,14 @@
       renderResumeList(resumes);
       updatePolling(resumes);
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     } finally {
       resumeLoadingEl.classList.add("hidden");
     }
   }
 
   function makeButton(label, className, onClick) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `btn ${className}`;
-    btn.textContent = label;
-    btn.addEventListener("click", onClick);
-    return btn;
+    return el("button", { type: "button", className: `btn btn-sm ${className}`, textContent: label, onClick });
   }
 
   function renderResumeList(resumes) {
@@ -166,39 +113,36 @@
       top.className = "resume-card-top";
 
       const info = document.createElement("div");
-      const title = document.createElement("div");
-      title.className = "resume-title";
-      title.textContent = resume.title;
-      const meta = document.createElement("div");
-      meta.className = "muted";
-      meta.textContent = `${resume.original_filename} · ${resume.file_format.toUpperCase()} · ${formatBytes(resume.file_size)}`;
-      info.appendChild(title);
-      info.appendChild(meta);
+      info.appendChild(el("div", { className: "resume-title", textContent: resume.title }));
+      info.appendChild(
+        el("div", {
+          className: "muted",
+          textContent: `${resume.original_filename} · ${resume.file_format.toUpperCase()} · ${formatBytes(resume.file_size)}`,
+        })
+      );
 
       const badges = document.createElement("div");
       badges.className = "badge-row";
 
       if (resume.is_preferred) {
-        const prefBadge = document.createElement("span");
-        prefBadge.className = "badge badge--preferred";
-        prefBadge.textContent = "Preferred";
-        badges.appendChild(prefBadge);
+        badges.appendChild(
+          el("span", { className: "badge badge--preferred" }, [el("span", { className: "status-dot" }), "Preferred"])
+        );
       }
 
-      const statusBadge = document.createElement("span");
-      statusBadge.className = `badge ${statusBadgeClass(resume.processing_status)}`;
-      statusBadge.textContent = resume.processing_status.replace(/_/g, " ");
-      badges.appendChild(statusBadge);
+      badges.appendChild(
+        el("span", { className: `badge ${statusBadgeClass(resume.processing_status)}` }, [
+          el("span", { className: "status-dot" }),
+          resume.processing_status.replace(/_/g, " "),
+        ])
+      );
 
       top.appendChild(info);
       top.appendChild(badges);
       card.appendChild(top);
 
       if (resume.processing_error) {
-        const errLine = document.createElement("p");
-        errLine.className = "muted";
-        errLine.textContent = `Error: ${resume.processing_error}`;
-        card.appendChild(errLine);
+        card.appendChild(el("p", { className: "muted", textContent: `Error: ${resume.processing_error}` }));
       }
 
       const actions = document.createElement("div");
@@ -208,11 +152,13 @@
         actions.appendChild(makeButton("Review & Confirm", "btn-primary", () => openReview(resume)));
       }
 
-      const downloadLink = document.createElement("a");
-      downloadLink.className = "btn btn-secondary";
-      downloadLink.href = `/api/resumes/${resume.id}/download/`;
-      downloadLink.textContent = "Download";
-      actions.appendChild(downloadLink);
+      actions.appendChild(
+        el("a", {
+          className: "btn btn-secondary btn-sm",
+          href: `/api/resumes/${resume.id}/download/`,
+          textContent: "Download",
+        })
+      );
 
       actions.appendChild(makeButton("Rename", "btn-secondary", () => renameResume(resume)));
 
@@ -232,50 +178,61 @@
   }
 
   async function renameResume(resume) {
-    const nextTitle = window.prompt("New resume title:", resume.title);
-    if (nextTitle === null || !nextTitle.trim()) return;
+    const nextTitle = await promptModal({
+      title: "Rename Resume",
+      label: "Display title",
+      initialValue: resume.title,
+      confirmLabel: "Save Title",
+    });
+    if (!nextTitle) return;
     try {
       await apiFetch(`/api/resumes/${resume.id}/`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: nextTitle.trim() }),
+        body: JSON.stringify({ title: nextTitle }),
       });
-      showBanner("Resume title updated.", "success");
+      showBanner(banner, "Resume title updated.", "success");
       await loadResumes();
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   }
 
   async function setPreferred(resumeId) {
     try {
       await apiFetch(`/api/resumes/${resumeId}/set-preferred/`, { method: "POST" });
-      showBanner("Preferred resume updated.", "success");
+      showBanner(banner, "Preferred resume updated.", "success");
       await loadResumes();
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   }
 
   async function retryResume(resumeId) {
     try {
       await apiFetch(`/api/resumes/${resumeId}/retry/`, { method: "POST" });
-      showBanner("Reprocessing queued.", "info");
+      showBanner(banner, "Reprocessing queued.", "info");
       await loadResumes();
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   }
 
   async function deleteResume(resume) {
-    if (!window.confirm(`Delete "${resume.title}" permanently?`)) return;
+    const confirmed = await confirmModal({
+      title: "Delete Resume",
+      message: `Permanently delete "${resume.title}" and its stored file?`,
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!confirmed) return;
     try {
       await apiFetch(`/api/resumes/${resume.id}/`, { method: "DELETE" });
       if (state.activeResumeId === resume.id) closeReview();
-      showBanner("Resume deleted.", "success");
+      showBanner(banner, "Resume deleted.", "success");
       await loadResumes();
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   }
 
@@ -290,7 +247,7 @@
       reviewPanel.classList.remove("hidden");
       reviewPanel.scrollIntoView({ behavior: "smooth" });
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   }
 
@@ -303,17 +260,14 @@
   function renderReviewAlerts(extraction) {
     reviewAlertsEl.textContent = "";
     const addNote = (text, kind) => {
-      const box = document.createElement("div");
-      box.className = `banner banner--${kind}`;
-      box.textContent = text;
-      reviewAlertsEl.appendChild(box);
+      reviewAlertsEl.appendChild(el("div", { className: `banner banner--${kind}`, textContent: text }));
     };
     if (extraction.missing_sections && extraction.missing_sections.length) {
       addNote(`Missing sections: ${extraction.missing_sections.join(", ")}`, "info");
     }
     if (extraction.uncertain_fields && extraction.uncertain_fields.length) {
       const reasons = extraction.uncertain_fields.map((u) => `${u.field}: ${u.reason}`).join(" | ");
-      addNote(`Uncertain fields: ${reasons}`, "info");
+      addNote(`Uncertain fields: ${reasons}`, "warning");
     }
     if (extraction.conflicts_with_profile && extraction.conflicts_with_profile.length) {
       const conflicts = extraction.conflicts_with_profile
@@ -338,19 +292,12 @@
       const items = data[section.key] || [];
       if (!items.length) continue;
 
-      const heading = document.createElement("h3");
-      heading.textContent = section.label;
-      structuredSectionsEl.appendChild(heading);
-
-      const grid = document.createElement("div");
-      grid.className = "entry-grid";
+      structuredSectionsEl.appendChild(el("h3", { textContent: section.label }));
+      const grid = el("div", { className: "entry-grid" });
 
       items.forEach((item, index) => {
-        const card = document.createElement("div");
-        card.className = "entry-card form-grid";
+        const card = el("div", { className: "entry-card form-grid" });
         section.fields.forEach((field) => {
-          const label = document.createElement("label");
-          label.textContent = field.replace(/_/g, " ");
           const input = field === "description" ? document.createElement("textarea") : document.createElement("input");
           if (field !== "description") input.type = field.endsWith("_date") ? "date" : "text";
           else input.rows = 2;
@@ -358,8 +305,7 @@
           input.dataset.section = section.key;
           input.dataset.index = String(index);
           input.dataset.field = field;
-          label.appendChild(input);
-          card.appendChild(label);
+          card.appendChild(el("label", { className: field === "description" ? "span-all" : "" }, [field.replace(/_/g, " "), input]));
         });
         grid.appendChild(card);
       });
@@ -402,7 +348,7 @@
 
   document.getElementById("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    clearBanner();
+    clearBanner(banner);
     const form = e.target;
     try {
       await apiFetch("/api/auth/login/", {
@@ -413,13 +359,13 @@
       form.reset();
       await checkSession();
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   });
 
   document.getElementById("register-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    clearBanner();
+    clearBanner(banner);
     const form = e.target;
     try {
       const data = await apiFetch("/api/auth/register/", {
@@ -430,15 +376,15 @@
       document.getElementById("verify-form").email.value = form.email.value;
       form.reset();
       switchAuthTab("verify");
-      showBanner(data.detail, "success");
+      showBanner(banner, data.detail, "success");
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   });
 
   document.getElementById("verify-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    clearBanner();
+    clearBanner(banner);
     const form = e.target;
     try {
       const data = await apiFetch("/api/auth/verify-email/", {
@@ -448,25 +394,15 @@
       });
       form.reset();
       switchAuthTab("login");
-      showBanner(data.detail, "success");
+      showBanner(banner, data.detail, "success");
     } catch (err) {
-      showBanner(err.message, "error");
-    }
-  });
-
-  document.getElementById("logout-btn").addEventListener("click", async () => {
-    try {
-      await apiFetch("/api/auth/logout/", { method: "POST" });
-      closeReview();
-      await checkSession();
-    } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   });
 
   document.getElementById("upload-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    clearBanner();
+    clearBanner(banner);
     const form = e.target;
     const submitBtn = document.getElementById("upload-submit");
     submitBtn.disabled = true;
@@ -478,10 +414,10 @@
 
       await apiFetch("/api/resumes/", { method: "POST", body: formData });
       form.reset();
-      showBanner("Resume uploaded and queued for processing.", "success");
+      showBanner(banner, "Resume uploaded and queued for processing.", "success");
       await loadResumes();
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Upload Resume";
@@ -502,9 +438,9 @@
       });
       state.activeReviewedData = updated.reviewed_data;
       renderReviewAlerts(updated);
-      showBanner("Reviewed resume fields saved.", "success");
+      showBanner(banner, "Reviewed resume fields saved.", "success");
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   });
 
@@ -523,13 +459,14 @@
         body: JSON.stringify({ personal_fields, sections, overwrite_existing }),
       });
       showBanner(
+        banner,
         `Profile updated (updated fields: ${result.updated_fields.length}, skipped conflicts: ${result.skipped_existing.length}).`,
         "success"
       );
       const extraction = await apiFetch(`/api/resumes/${state.activeResumeId}/extraction/`);
       renderReviewAlerts(extraction);
     } catch (err) {
-      showBanner(err.message, "error");
+      showBanner(banner, err.message, "error");
     }
   });
 

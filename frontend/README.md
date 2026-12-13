@@ -1,7 +1,7 @@
 # Frontend
 
-Server-rendered HTML templates, CSS, and vanilla JavaScript served by Django.
+Server-rendered Django templates, shared CSS design tokens, and modular vanilla JavaScript.
 
-- `templates/` — `base.html`, `home.html`, and `resumes.html` (Resume Library UI)
-- `static/css/app.css` — Shared layout and component styles
-- `static/js/resumes.js` — Session auth, resume uploads, status polling, extraction editing, and profile confirmation
+- `templates/` — `base.html`, `home.html`, `login.html`, `register.html`, `verify_email.html`, `reset_password.html`, `profile.html`, `resumes.html`, `preferences.html`, and `portals.html`
+- `static/css/app.css` — Shared design tokens, responsive navigation, cards, tables, modals, and form controls
+- `static/js/` — Shared `app.js` runtime (`apiFetch`, modals, tag inputs, session header) plus page modules (`auth.js`, `overview.js`, `profile.js`, `resumes.js`, `preferences.js`, `portals.js`)

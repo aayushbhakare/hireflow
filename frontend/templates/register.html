@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Create Account — HireFlow{% endblock %}
+{% block container_class %}container container--narrow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section class="auth-card">
+    <h1 class="page-title">Create your account</h1>
+    <p class="page-subtitle">We will send a 6-digit verification code to confirm your email address.</p>
+
+    <hr class="divider">
+
+    <form id="register-form" class="stack-form">
+      <label>
+        Email address
+        <input type="email" name="email" required autocomplete="email" placeholder="you@example.com">
+      </label>
+      <label>
+        Password
+        <input type="password" name="password" required minlength="8" autocomplete="new-password">
+        <span class="muted">Use at least 8 characters and avoid common passwords.</span>
+      </label>
+      <div>
+        <button type="submit" class="btn btn-primary">Create Account</button>
+      </div>
+    </form>
+
+    <div class="auth-footer">
+      <span>Already have an account? <a href="/login/">Sign in</a></span>
+      <a href="/verify-email/">Enter OTP code</a>
+    </div>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/auth.js' %}"></script>
+{% endblock %}

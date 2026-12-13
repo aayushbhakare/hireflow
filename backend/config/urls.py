@@ -28,11 +28,20 @@ def health(request):
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("", TemplateView.as_view(template_name="home.html"), name="home"),
+    path("login/", TemplateView.as_view(template_name="login.html"), name="login-page"),
+    path("register/", TemplateView.as_view(template_name="register.html"), name="register-page"),
+    path("verify-email/", TemplateView.as_view(template_name="verify_email.html"), name="verify-email-page"),
+    path("reset-password/", TemplateView.as_view(template_name="reset_password.html"), name="reset-password-page"),
+    path("profile/", TemplateView.as_view(template_name="profile.html"), name="profile-page"),
     path("resumes/", TemplateView.as_view(template_name="resumes.html"), name="resumes-page"),
+    path("preferences/", TemplateView.as_view(template_name="preferences.html"), name="preferences-page"),
+    path("portals/", TemplateView.as_view(template_name="portals.html"), name="portals-page"),
     path("api/health/", health, name="health"),
     path("api/auth/", include("apps.accounts.urls")),
     path("api/profile/", include("apps.candidates.urls")),
     path("api/resumes/", include("apps.resumes.urls")),
+    path("api/preferences/", include("apps.preferences.urls")),
+    path("api/portals/", include("apps.portals.urls")),
 ]
 
 if settings.DEBUG:

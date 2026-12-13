@@ -18,6 +18,26 @@ class FoundationTests(TestCase):
         self.assertContains(response, "HireFlow")
         self.assertContains(response, "/static/css/app.css")
 
+    def test_phase4_frontend_pages_render_with_shared_navigation(self):
+        pages = [
+            ("/login/", "/static/js/auth.js"),
+            ("/register/", "/static/js/auth.js"),
+            ("/verify-email/", "/static/js/auth.js"),
+            ("/reset-password/", "/static/js/auth.js"),
+            ("/profile/", "/static/js/profile.js"),
+            ("/resumes/", "/static/js/resumes.js"),
+            ("/preferences/", "/static/js/preferences.js"),
+            ("/portals/", "/static/js/portals.js"),
+        ]
+        for url, script in pages:
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 200, msg=f"Failed rendering {url}")
+            self.assertContains(res, "/static/css/app.css")
+            self.assertContains(res, "/static/js/app.js")
+            self.assertContains(res, script)
+            self.assertContains(res, 'href="/preferences/"')
+            self.assertContains(res, 'href="/portals/"')
+
     def test_static_css_file_exists(self):
         self.assertIsNotNone(finders.find("css/app.css"))
 

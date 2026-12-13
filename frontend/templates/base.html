@@ -10,16 +10,53 @@
 <body>
   <header class="site-header">
     <div class="site-header-inner">
-      <a class="brand" href="/">HireFlow</a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="/">Home</a>
-        <a href="/resumes/">Resume Library</a>
+      <div class="header-left">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+              <path d="M3 3h4v4H3V3zm6 0h4v4H9V3zM3 9h10v4H3V9z" fill="currentColor"/>
+            </svg>
+          </span>
+          <span>HireFlow</span>
+        </a>
+        <button id="nav-toggle-btn" type="button" class="btn btn-secondary btn-sm nav-toggle" aria-expanded="false" aria-controls="primary-nav">
+          Menu
+        </button>
+      </div>
+
+      <nav id="primary-nav" class="site-nav" aria-label="Primary">
+        <a href="/" class="{% if request.path == '/' %}is-active{% endif %}"{% if request.path == '/' %} aria-current="page"{% endif %}>Overview</a>
+        <a href="/profile/" class="{% if request.path == '/profile/' %}is-active{% endif %}"{% if request.path == '/profile/' %} aria-current="page"{% endif %}>Profile</a>
+        <a href="/resumes/" class="{% if request.path == '/resumes/' %}is-active{% endif %}"{% if request.path == '/resumes/' %} aria-current="page"{% endif %}>Resumes</a>
+        <a href="/preferences/" class="{% if request.path == '/preferences/' %}is-active{% endif %}"{% if request.path == '/preferences/' %} aria-current="page"{% endif %}>Preferences</a>
+        <a href="/portals/" class="{% if request.path == '/portals/' %}is-active{% endif %}"{% if request.path == '/portals/' %} aria-current="page"{% endif %}>Portals</a>
       </nav>
+
+      <div id="nav-session" class="nav-session">
+        <span id="nav-user-email" class="nav-user-pill hidden"></span>
+        <button id="nav-logout-btn" type="button" class="btn btn-secondary btn-sm hidden">Sign Out</button>
+        <a id="nav-login-link" href="/login/" class="btn btn-secondary btn-sm">Sign In</a>
+        <a id="nav-register-link" href="/register/" class="btn btn-primary btn-sm">Create Account</a>
+      </div>
     </div>
   </header>
+
   <main class="{% block container_class %}container{% endblock %}">
     {% block content %}{% endblock %}
   </main>
+
+  <div id="hf-modal" class="hf-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hf-modal-title">
+    <div class="hf-modal-dialog">
+      <div class="section-header">
+        <h2 id="hf-modal-title"></h2>
+        <button id="hf-modal-close" type="button" class="btn btn-secondary btn-sm" aria-label="Close dialog">Close</button>
+      </div>
+      <div id="hf-modal-body"></div>
+      <div id="hf-modal-actions" class="hf-modal-actions"></div>
+    </div>
+  </div>
+
+  <script src="{% static 'js/app.js' %}"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

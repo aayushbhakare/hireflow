@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Sign In — HireFlow{% endblock %}
+{% block container_class %}container container--narrow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section class="auth-card">
+    <h1 class="page-title">Sign in to HireFlow</h1>
+    <p class="page-subtitle">Manage your verified profile, resumes, preferences, and portal connections.</p>
+
+    <hr class="divider">
+
+    <form id="login-form" class="stack-form">
+      <label>
+        Email address
+        <input type="email" name="email" required autocomplete="email" placeholder="you@example.com">
+      </label>
+      <label>
+        Password
+        <input type="password" name="password" required autocomplete="current-password">
+      </label>
+      <div class="action-row">
+        <button type="submit" class="btn btn-primary">Sign In</button>
+        <a id="unverified-link" href="/verify-email/" class="btn btn-secondary hidden">Verify Email OTP</a>
+      </div>
+    </form>
+
+    <div class="auth-footer">
+      <a href="/register/">Create an account</a>
+      <a href="/reset-password/">Forgot password?</a>
+    </div>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/auth.js' %}"></script>
+{% endblock %}

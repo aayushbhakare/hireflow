@@ -1,12 +1,90 @@
 {% extends "base.html" %}
+{% load static %}
 
-{% block title %}HireFlow{% endblock %}
+{% block title %}HireFlow — Workspace Overview{% endblock %}
 
 {% block content %}
-  <section class="panel">
-    <h1>HireFlow</h1>
-    <p>Local development environment is running.</p>
-    <p><a href="/resumes/">Open Resume Library</a></p>
-    <p><a href="/api/health/">Health check endpoint</a></p>
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="overview-guest" class="panel hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">HireFlow Workspace</h1>
+        <p class="page-subtitle">
+          Maintain your verified candidate profile, resume library, search preferences, and job portal connections in one place.
+        </p>
+      </div>
+      <div class="action-row">
+        <a href="/login/" class="btn btn-primary">Sign In</a>
+        <a href="/register/" class="btn btn-secondary">Create Account</a>
+      </div>
+    </div>
+
+    <div class="summary-grid">
+      <div class="stat-card">
+        <span class="stat-label">Verified Profile</span>
+        <span class="stat-value">Source of truth</span>
+        <span class="stat-meta">Personal facts, skills, education, projects, and work history stay user-confirmed.</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Resume Library</span>
+        <span class="stat-value">PDF &amp; DOCX</span>
+        <span class="stat-meta">Asynchronous background parsing with side-by-side review and conflict alerts.</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Job Preferences</span>
+        <span class="stat-value">Roles &amp; Filters</span>
+        <span class="stat-meta">Target roles, salary, experience, work arrangement, location filters, and exclusions.</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Portal Connections</span>
+        <span class="stat-value">Session-isolated</span>
+        <span class="stat-meta">Encrypted session storage and per-portal resume defaults without storing passwords.</span>
+      </div>
+    </div>
   </section>
+
+  <section id="overview-authed" class="hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Workspace Overview</h1>
+        <p class="page-subtitle">Review your configuration before discovery and matching workflows run.</p>
+      </div>
+      <a href="/preferences/" class="btn btn-primary">Configure Preferences</a>
+    </div>
+
+    <div class="summary-grid">
+      <article class="stat-card">
+        <span class="stat-label">Candidate Profile</span>
+        <span id="ov-profile-status" class="stat-value">Loading...</span>
+        <span id="ov-profile-meta" class="stat-meta"></span>
+        <div><a href="/profile/" class="btn btn-secondary btn-sm">Manage Profile</a></div>
+      </article>
+
+      <article class="stat-card">
+        <span class="stat-label">Resume Library</span>
+        <span id="ov-resumes-status" class="stat-value">Loading...</span>
+        <span id="ov-resumes-meta" class="stat-meta"></span>
+        <div><a href="/resumes/" class="btn btn-secondary btn-sm">Open Resumes</a></div>
+      </article>
+
+      <article class="stat-card">
+        <span class="stat-label">Job Preferences</span>
+        <span id="ov-prefs-status" class="stat-value">Loading...</span>
+        <span id="ov-prefs-meta" class="stat-meta"></span>
+        <div><a href="/preferences/" class="btn btn-secondary btn-sm">Edit Preferences</a></div>
+      </article>
+
+      <article class="stat-card">
+        <span class="stat-label">Portal Connections</span>
+        <span id="ov-portals-status" class="stat-value">Loading...</span>
+        <span id="ov-portals-meta" class="stat-meta"></span>
+        <div><a href="/portals/" class="btn btn-secondary btn-sm">View Portals</a></div>
+      </article>
+    </div>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/overview.js' %}"></script>
 {% endblock %}

@@ -22,6 +22,9 @@ if not EMAIL_HOST or not EMAIL_HOST_USER or not EMAIL_HOST_PASSWORD or not os.en
         "Production SMTP settings (EMAIL_HOST, EMAIL_HOST_USER, EMAIL_HOST_PASSWORD, DEFAULT_FROM_EMAIL) must be set."
     )
 
+if not PORTAL_ENCRYPTION_KEY:
+    raise ImproperlyConfigured("PORTAL_ENCRYPTION_KEY must be set in production.")
+
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_SSL_REDIRECT = True
 SECURE_HSTS_SECONDS = 31536000

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Verify Email — HireFlow{% endblock %}
+{% block container_class %}container container--narrow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section class="auth-card">
+    <h1 class="page-title">Verify your email</h1>
+    <p class="page-subtitle">Enter the 6-digit code sent to your inbox. Codes expire after 10 minutes.</p>
+
+    <hr class="divider">
+
+    <form id="verify-form" class="stack-form">
+      <label>
+        Email address
+        <input type="email" name="email" required autocomplete="email">
+      </label>
+      <label>
+        6-digit verification code
+        <input type="text" name="otp" required pattern="\d{6}" maxlength="6" inputmode="numeric" placeholder="123456">
+      </label>
+      <div class="action-row">
+        <button type="submit" class="btn btn-primary">Verify Email</button>
+        <button id="resend-otp-btn" type="button" class="btn btn-secondary">Resend Code</button>
+      </div>
+    </form>
+
+    <div class="auth-footer">
+      <a href="/login/">Back to Sign In</a>
+      <a href="/register/">Register another email</a>
+    </div>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/auth.js' %}"></script>
+{% endblock %}

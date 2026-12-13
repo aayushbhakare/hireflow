@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Portal Connections — HireFlow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-gate" class="panel hidden">
+    <h1 class="page-title">Sign in required</h1>
+    <p class="page-subtitle">Please sign in to manage your job portal connections and resume defaults.</p>
+    <div class="action-row" style="margin-top: 1rem;">
+      <a href="/login/?next=/portals/" class="btn btn-primary">Sign In</a>
+      <a href="/register/" class="btn btn-secondary">Create Account</a>
+    </div>
+  </section>
+
+  <section id="portals-workspace" class="hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Portal Connections</h1>
+        <p class="page-subtitle">
+          Configure portal connections, session health checks, and portal-specific resume handling. HireFlow never stores portal passwords or bypasses CAPTCHA/OTP gates.
+        </p>
+      </div>
+      <button id="refresh-portals-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+    </div>
+
+    <div class="summary-grid">
+      <div class="stat-card">
+        <span class="stat-label">Tracked Portals</span>
+        <span id="portals-total" class="stat-value">0</span>
+        <span class="stat-meta">Supported catalog &amp; user-assisted placeholders</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Verified Active</span>
+        <span id="portals-connected" class="stat-value">0</span>
+        <span class="stat-meta">Requires verified portal session</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Pending / Needs Reconnection</span>
+        <span id="portals-pending" class="stat-value">0</span>
+        <span class="stat-meta">Awaiting user-assisted login or refresh</span>
+      </div>
+    </div>
+
+    <div id="portals-loading" class="muted hidden">Loading portal catalog...</div>
+    <div id="portals-grid" class="portal-grid"></div>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/portals.js' %}"></script>
+{% endblock %}

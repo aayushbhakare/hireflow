@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Job Preferences — HireFlow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-gate" class="panel hidden">
+    <h1 class="page-title">Sign in required</h1>
+    <p class="page-subtitle">Please sign in to configure your job preferences and exclusions.</p>
+    <div class="action-row" style="margin-top: 1rem;">
+      <a href="/login/?next=/preferences/" class="btn btn-primary">Sign In</a>
+      <a href="/register/" class="btn btn-secondary">Create Account</a>
+    </div>
+  </section>
+
+  <section id="preferences-workspace" class="hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Job Preferences</h1>
+        <p class="page-subtitle">Define target roles, compensation expectations, filters, and company exclusions separately from your Candidate Profile.</p>
+      </div>
+      <div class="action-row">
+        <span id="pref-status-badge" class="badge">Not configured</span>
+        <button id="delete-prefs-btn" type="button" class="btn btn-danger btn-sm hidden">Clear Preferences</button>
+      </div>
+    </div>
+
+    <form id="preferences-form" class="stack-form">
+      <section class="panel">
+        <div class="section-header">
+          <h2>Target Roles &amp; Skills</h2>
+          <label class="checkbox-row">
+            <input type="checkbox" name="is_active" checked>
+            Preferences active for job searches
+          </label>
+        </div>
+
+        <div class="form-grid">
+          <div>
+            <span class="field-label">Preferred job roles</span>
+            <p class="muted" style="margin: 0.15rem 0 0.45rem;">Add one or more target job titles.</p>
+            <div id="tag-target_roles"></div>
+          </div>
+          <div>
+            <span class="field-label">Preferred skills &amp; technologies</span>
+            <p class="muted" style="margin: 0.15rem 0 0.45rem;">Highlight stack keywords to prioritize.</p>
+            <div id="tag-preferred_skills"></div>
+          </div>
+          <div class="span-all">
+            <span class="field-label">Preferred industries</span>
+            <div id="tag-preferred_industries" style="margin-top: 0.35rem;"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Work Arrangement &amp; Employment Type</h2>
+        <div class="form-grid">
+          <fieldset>
+            <legend>Work Arrangement</legend>
+            <div class="pill-group">
+              <label class="pill-toggle"><input type="checkbox" name="work_modes" value="remote"> Remote</label>
+              <label class="pill-toggle"><input type="checkbox" name="work_modes" value="hybrid"> Hybrid</label>
+              <label class="pill-toggle"><input type="checkbox" name="work_modes" value="onsite"> On-site</label>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Employment Type</legend>
+            <div class="pill-group">
+              <label class="pill-toggle"><input type="checkbox" name="employment_types" value="full_time"> Full-time</label>
+              <label class="pill-toggle"><input type="checkbox" name="employment_types" value="part_time"> Part-time</label>
+              <label class="pill-toggle"><input type="checkbox" name="employment_types" value="contract"> Contract</label>
+              <label class="pill-toggle"><input type="checkbox" name="employment_types" value="internship"> Internship</label>
+              <label class="pill-toggle"><input type="checkbox" name="employment_types" value="freelance"> Freelance</label>
+            </div>
+          </fieldset>
+        </div>
+
+        <hr class="divider">
+
+        <div>
+          <span class="field-label">Preferred locations</span>
+          <p class="muted" style="margin: 0.15rem 0 0.45rem;">
+            Used as a job-search filter only — location never affects job suitability scores.
+          </p>
+          <div id="tag-preferred_locations"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Compensation &amp; Experience</h2>
+        <div class="form-grid">
+          <label>
+            Currency
+            <select name="salary_currency">
+              <option value="INR">INR</option>
+              <option value="USD">USD</option>
+              <option value="EUR">EUR</option>
+              <option value="GBP">GBP</option>
+              <option value="SGD">SGD</option>
+              <option value="AED">AED</option>
+              <option value="CAD">CAD</option>
+              <option value="AUD">AUD</option>
+            </select>
+          </label>
+          <label>Minimum annual salary <input type="number" name="salary_min" min="0" step="1" placeholder="Optional"></label>
+          <label>Maximum annual salary <input type="number" name="salary_max" min="0" step="1" placeholder="Optional"></label>
+          <label>
+            Experience level
+            <select name="experience_level">
+              <option value="">Not specified</option>
+              <option value="fresher">Fresher (0-1 yrs)</option>
+              <option value="junior">Junior (1-3 yrs)</option>
+              <option value="mid">Mid-level (3-6 yrs)</option>
+              <option value="senior">Senior (6-10 yrs)</option>
+              <option value="lead">Lead / Staff (10+ yrs)</option>
+            </select>
+          </label>
+          <label>Minimum years of experience <input type="number" name="min_experience_years" min="0" max="50" step="0.5" placeholder="Optional"></label>
+          <label>Maximum years of experience <input type="number" name="max_experience_years" min="0" max="50" step="0.5" placeholder="Optional"></label>
+          <label>Notice period (days) <input type="number" name="notice_period_days" min="0" max="365" step="1" placeholder="Optional"></label>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Excluded Companies</h2>
+        <p class="muted" style="margin-top: 0;">Companies added here will be excluded during future job filtering.</p>
+        <div id="tag-excluded_companies"></div>
+      </section>
+
+      <div class="action-row">
+        <button id="save-prefs-btn" type="submit" class="btn btn-primary">Save Preferences</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/preferences.js' %}"></script>
+{% endblock %}

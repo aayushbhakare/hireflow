@@ -2,65 +2,84 @@
 {% load static %}
 
 {% block title %}Resume Library — HireFlow{% endblock %}
-{% block container_class %}container container--wide{% endblock %}
 
 {% block content %}
   <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
 
   <section id="auth-panel" class="panel hidden">
+    <div class="section-header">
+      <div>
+        <h1 class="page-title">Resume Library</h1>
+        <p class="page-subtitle">Sign in to upload, review, and manage your resumes.</p>
+      </div>
+      <div class="action-row">
+        <a href="/login/?next=/resumes/" class="btn btn-secondary btn-sm">Dedicated Sign In</a>
+        <a href="/reset-password/" class="btn btn-secondary btn-sm">Reset Password</a>
+      </div>
+    </div>
+
+    <hr class="divider">
+
     <div class="auth-tabs" role="tablist">
-      <button type="button" class="btn btn-secondary active" data-auth-tab="login">Sign In</button>
-      <button type="button" class="btn btn-secondary" data-auth-tab="register">Register</button>
-      <button type="button" class="btn btn-secondary" data-auth-tab="verify">Verify Email OTP</button>
+      <button type="button" class="btn btn-secondary btn-sm active" data-auth-tab="login">Sign In</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-auth-tab="register">Register</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-auth-tab="verify">Verify Email OTP</button>
     </div>
 
     <form id="login-form" class="stack-form">
-      <h2>Sign in to manage resumes</h2>
-      <label>Email <input type="email" name="email" required autocomplete="email"></label>
-      <label>Password <input type="password" name="password" required autocomplete="current-password"></label>
-      <button type="submit" class="btn btn-primary">Sign In</button>
+      <div class="form-grid">
+        <label>Email <input type="email" name="email" required autocomplete="email"></label>
+        <label>Password <input type="password" name="password" required autocomplete="current-password"></label>
+      </div>
+      <div><button type="submit" class="btn btn-primary">Sign In</button></div>
     </form>
 
     <form id="register-form" class="stack-form hidden">
-      <h2>Create an account</h2>
-      <label>Email <input type="email" name="email" required autocomplete="email"></label>
-      <label>Password <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
-      <button type="submit" class="btn btn-primary">Register</button>
+      <div class="form-grid">
+        <label>Email <input type="email" name="email" required autocomplete="email"></label>
+        <label>Password <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
+      </div>
+      <div><button type="submit" class="btn btn-primary">Create Account</button></div>
     </form>
 
     <form id="verify-form" class="stack-form hidden">
-      <h2>Verify email with OTP</h2>
-      <label>Email <input type="email" name="email" required autocomplete="email"></label>
-      <label>6-digit code <input type="text" name="otp" required pattern="\d{6}" maxlength="6"></label>
-      <button type="submit" class="btn btn-primary">Verify Email</button>
+      <div class="form-grid">
+        <label>Email <input type="email" name="email" required autocomplete="email"></label>
+        <label>6-digit code <input type="text" name="otp" required pattern="\d{6}" maxlength="6"></label>
+      </div>
+      <div><button type="submit" class="btn btn-primary">Verify Email</button></div>
     </form>
   </section>
 
   <section id="library-panel" class="hidden">
-    <div class="panel header-row">
+    <div class="page-header">
       <div>
-        <h1>Resume Library</h1>
-        <p class="muted">Signed in as <span id="user-email"></span></p>
+        <h1 class="page-title">Resume Library</h1>
+        <p class="page-subtitle">
+          Upload multiple PDF or DOCX resumes, review extracted facts separately from your verified profile, and choose one preferred resume.
+        </p>
       </div>
-      <button id="logout-btn" type="button" class="btn btn-secondary">Sign Out</button>
+      <span id="user-email" class="muted"></span>
     </div>
 
     <section class="panel">
       <h2>Upload Resume</h2>
       <form id="upload-form" class="upload-grid">
-        <label>
-          Display title (optional)
-          <input type="text" name="title" maxlength="160" placeholder="e.g. Backend Python Resume">
-        </label>
-        <label>
-          Resume file (PDF or DOCX, max 5 MB)
-          <input type="file" name="file" accept=".pdf,.docx" required>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" name="is_preferred">
-          Set as preferred resume
-        </label>
-        <div>
+        <div class="form-grid">
+          <label>
+            Display title (optional)
+            <input type="text" name="title" maxlength="160" placeholder="e.g. Backend Python Resume">
+          </label>
+          <label>
+            Resume file (PDF or DOCX, max 5 MB)
+            <input type="file" name="file" accept=".pdf,.docx" required>
+          </label>
+        </div>
+        <div class="action-row">
+          <label class="checkbox-row">
+            <input type="checkbox" name="is_preferred">
+            Set as preferred resume
+          </label>
           <button id="upload-submit" type="submit" class="btn btn-primary">Upload Resume</button>
         </div>
       </form>
@@ -69,7 +88,7 @@
     <section class="panel">
       <div class="section-header">
         <h2>Your Resumes</h2>
-        <button id="refresh-btn" type="button" class="btn btn-secondary">Refresh</button>
+        <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
       </div>
       <div id="resume-loading" class="muted hidden">Loading resumes...</div>
       <div id="resume-empty" class="empty-state hidden">No resumes uploaded yet. Upload a PDF or DOCX resume above.</div>
@@ -82,7 +101,7 @@
           <h2 id="review-heading">Review Extracted Information</h2>
           <p class="muted">Extracted values remain unverified until you explicitly confirm them to your Candidate Profile.</p>
         </div>
-        <button id="close-review-btn" type="button" class="btn btn-secondary">Close</button>
+        <button id="close-review-btn" type="button" class="btn btn-secondary btn-sm">Close</button>
       </div>
 
       <div id="review-alerts" class="review-alerts"></div>
@@ -116,7 +135,7 @@
 
       <form id="confirm-form" class="stack-form">
         <h3>Confirm Updates to Candidate Profile</h3>
-        <p class="muted">Select which reviewed sections to apply to your verified Candidate Profile.</p>
+        <p class="muted">Select which reviewed fields and sections to apply to your verified Candidate Profile.</p>
         <div class="confirm-grid">
           <fieldset>
             <legend>Personal Fields</legend>
