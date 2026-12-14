@@ -6,6 +6,7 @@
   const state = {
     activeResumeId: null,
     activeReviewedData: null,
+    activeAnalysisResume: null,
     pollTimer: null,
   };
 
@@ -28,6 +29,11 @@
   const reviewPanel = document.getElementById("review-panel");
   const reviewAlertsEl = document.getElementById("review-alerts");
   const structuredSectionsEl = document.getElementById("structured-sections");
+  const analysisPanel = document.getElementById("analysis-panel");
+  const analysisMetaEl = document.getElementById("analysis-meta");
+  const analysisStatusBox = document.getElementById("analysis-status-box");
+  const analysisContentEl = document.getElementById("analysis-content");
+  const refreshAnalysisBtn = document.getElementById("refresh-analysis-btn");
 
   function switchAuthTab(tabName) {
     document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
@@ -44,6 +50,7 @@
       if (!me) {
         authPanel.classList.remove("hidden");
         libraryPanel.classList.add("hidden");
+        closeAnalysis();
         stopPolling();
         return;
       }
@@ -76,7 +83,11 @@
   }
 
   function updatePolling(resumes) {
-    const active = resumes.some((r) => ["uploaded", "pending_processing", "processing"].includes(r.processing_status));
+    const active = resumes.some(
+      (r) =>
+        ["uploaded", "pending_processing", "processing"].includes(r.processing_status) ||
+        ["pending", "processing"].includes(r.intelligence_status)
+    );
     if (active && state.pollTimer === null) {
       state.pollTimer = setInterval(() => loadResumes({ quiet: true }), 2000);
     } else if (!active) {
@@ -90,6 +101,15 @@
       const resumes = await apiFetch("/api/resumes/");
       renderResumeList(resumes);
       updatePolling(resumes);
+      if (state.activeAnalysisResume) {
+        const current = resumes.find((r) => r.id === state.activeAnalysisResume.id);
+        if (current) {
+          state.activeAnalysisResume = current;
+          if (current.intelligence_status) {
+            await fetchAndRenderAnalysis(current, { scroll: false });
+          }
+        }
+      }
     } catch (err) {
       showBanner(banner, err.message, "error");
     } finally {
@@ -137,6 +157,18 @@
         ])
       );
 
+      if (resume.intelligence_status) {
+        badges.appendChild(
+          el("span", { className: `badge ${statusBadgeClass(resume.intelligence_status)}` }, [
+            el("span", { className: "status-dot" }),
+            `AI: ${resume.intelligence_status}`,
+          ])
+        );
+      }
+      if (resume.intelligence_stale) {
+        badges.appendChild(el("span", { className: "badge badge--stale", textContent: "AI analysis stale" }));
+      }
+
       top.appendChild(info);
       top.appendChild(badges);
       card.appendChild(top);
@@ -150,6 +182,13 @@
 
       if (resume.processing_status === "completed") {
         actions.appendChild(makeButton("Review & Confirm", "btn-primary", () => openReview(resume)));
+        if (resume.intelligence_status === "completed") {
+          actions.appendChild(makeButton("View AI Analysis", "btn-secondary", () => openAnalysis(resume)));
+        } else if (["pending", "processing"].includes(resume.intelligence_status)) {
+          actions.appendChild(makeButton("AI Analyzing...", "btn-secondary", () => openAnalysis(resume)));
+        } else {
+          actions.appendChild(makeButton("Analyze Resume", "btn-secondary", () => startAnalysis(resume)));
+        }
       }
 
       actions.appendChild(
@@ -229,6 +268,7 @@
     try {
       await apiFetch(`/api/resumes/${resume.id}/`, { method: "DELETE" });
       if (state.activeResumeId === resume.id) closeReview();
+      if (state.activeAnalysisResume && state.activeAnalysisResume.id === resume.id) closeAnalysis();
       showBanner(banner, "Resume deleted.", "success");
       await loadResumes();
     } catch (err) {
@@ -465,10 +505,282 @@
       );
       const extraction = await apiFetch(`/api/resumes/${state.activeResumeId}/extraction/`);
       renderReviewAlerts(extraction);
+      if (state.activeAnalysisResume && state.activeAnalysisResume.id === state.activeResumeId) {
+        await fetchAndRenderAnalysis(state.activeAnalysisResume, { scroll: false });
+      }
     } catch (err) {
       showBanner(banner, err.message, "error");
     }
   });
+
+  async function startAnalysis(resume, { refresh = false } = {}) {
+    clearBanner(banner);
+    state.activeAnalysisResume = resume;
+    try {
+      const intel = await apiFetch(`/api/resumes/${resume.id}/analysis/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh }),
+      });
+      renderAnalysisPanel(resume, intel);
+      analysisPanel.classList.remove("hidden");
+      analysisPanel.scrollIntoView({ behavior: "smooth" });
+      showBanner(
+        banner,
+        intel.status === "completed" ? "Loaded AI resume analysis." : "AI resume analysis queued.",
+        "info"
+      );
+      await loadResumes({ quiet: true });
+    } catch (err) {
+      showBanner(banner, err.message, "error");
+    }
+  }
+
+  async function openAnalysis(resume) {
+    state.activeAnalysisResume = resume;
+    await fetchAndRenderAnalysis(resume, { scroll: true });
+  }
+
+  async function fetchAndRenderAnalysis(resume, { scroll = false } = {}) {
+    try {
+      const intel = await apiFetch(`/api/resumes/${resume.id}/analysis/`);
+      renderAnalysisPanel(resume, intel);
+      analysisPanel.classList.remove("hidden");
+      if (scroll) analysisPanel.scrollIntoView({ behavior: "smooth" });
+    } catch (err) {
+      showBanner(banner, err.message, "error");
+    }
+  }
+
+  function closeAnalysis() {
+    state.activeAnalysisResume = null;
+    analysisPanel.classList.add("hidden");
+    analysisMetaEl.textContent = "";
+    analysisStatusBox.textContent = "";
+    analysisContentEl.textContent = "";
+  }
+
+  function makeBox(title, bodyNodes) {
+    const box = el("div", { className: "detail-box" }, [el("h3", { textContent: title })]);
+    bodyNodes.forEach((n) => {
+      if (n) box.appendChild(n);
+    });
+    return box;
+  }
+
+  function makeBulletList(items, emptyText, renderFn) {
+    if (!items || !items.length) {
+      return el("p", { className: "muted", textContent: emptyText });
+    }
+    const ul = el("ul", { className: "plain-list" });
+    items.forEach((item) => ul.appendChild(renderFn ? renderFn(item) : el("li", { textContent: String(item) })));
+    return ul;
+  }
+
+  function renderSkillGroup(label, entries) {
+    if (!entries || !entries.length) return null;
+    const chips = el(
+      "div",
+      { className: "chip-list" },
+      entries.map((entry) => el("span", { className: "chip", title: entry.evidence || "", textContent: entry.name }))
+    );
+    return el("div", {}, [el("div", { className: "meta-kv-label", textContent: label }), chips]);
+  }
+
+  function renderAnalysisPanel(resume, intel) {
+    document.getElementById("analysis-heading").textContent = `Resume Intelligence: ${resume.title}`;
+    analysisMetaEl.textContent = "";
+    analysisStatusBox.textContent = "";
+    analysisContentEl.textContent = "";
+
+    analysisMetaEl.appendChild(
+      el("span", { className: `badge ${statusBadgeClass(intel.status)}` }, [
+        el("span", { className: "status-dot" }),
+        intel.status,
+      ])
+    );
+    if (intel.is_stale) {
+      analysisMetaEl.appendChild(el("span", { className: "badge badge--stale", textContent: "Content changed — refresh recommended" }));
+    }
+    if (intel.ai_provider) {
+      analysisMetaEl.appendChild(
+        el("span", { className: "badge", textContent: `${intel.ai_provider} · ${intel.ai_model || "default"}` })
+      );
+    }
+    if (intel.cache_hit) {
+      analysisMetaEl.appendChild(el("span", { className: "badge badge--informational", textContent: "Cache hit" }));
+    }
+
+    refreshAnalysisBtn.disabled = ["pending", "processing"].includes(intel.status);
+
+    if (["pending", "processing"].includes(intel.status)) {
+      analysisStatusBox.appendChild(
+        el("div", {
+          className: "banner banner--info",
+          textContent: "AI analysis is running in the background. This view updates automatically once completed.",
+        })
+      );
+      return;
+    }
+
+    if (intel.status === "failed") {
+      analysisStatusBox.appendChild(
+        el("div", {
+          className: "banner banner--error",
+          textContent: intel.error_message || "Resume AI analysis failed. Click Refresh Analysis to retry.",
+        })
+      );
+      return;
+    }
+
+    const data = intel.analysis_data || {};
+    const explicit = data.explicit_findings || {};
+    const obs = data.ai_observations || {};
+    const cmp = intel.profile_comparison || {};
+
+    analysisStatusBox.appendChild(
+      el("div", {
+        className: "banner banner--warning",
+        textContent:
+          "AI observations and extracted insights never auto-edit your verified Candidate Profile. Confirm verified changes via Review & Confirm.",
+      })
+    );
+
+    const obsGrid = el("div", { className: "analysis-grid" });
+    obsGrid.appendChild(
+      makeBox("AI Professional Summary & Completeness", [
+        el("p", { textContent: obs.professional_summary || "No summary generated." }),
+        obs.completeness_assessment
+          ? el("div", { className: "muted" }, [
+              el("strong", { textContent: `Completeness (${obs.completeness_assessment.level}): ` }),
+              obs.completeness_assessment.notes || "",
+            ])
+          : null,
+        obs.experience_summary ? el("p", { className: "muted", textContent: `Experience: ${obs.experience_summary}` }) : null,
+        obs.project_summary ? el("p", { className: "muted", textContent: `Projects: ${obs.project_summary}` }) : null,
+      ])
+    );
+
+    obsGrid.appendChild(
+      makeBox("Strengths & Potential Gaps (AI Observations)", [
+        el("strong", { textContent: "Technical Strengths" }),
+        makeBulletList(obs.technical_strengths, "No strengths highlighted.", (s) =>
+          el("li", {}, [
+            el("span", { textContent: `${s.strength} ` }),
+            el("span", { className: "badge", textContent: s.basis }),
+            s.evidence ? el("span", { className: "evidence-quote", textContent: `Evidence: "${s.evidence}"` }) : null,
+          ])
+        ),
+        el("strong", { textContent: "Potential Skill Gaps" }),
+        makeBulletList(obs.potential_skill_gaps, "No obvious skill gaps identified."),
+        el("strong", { textContent: "Improvement Suggestions" }),
+        makeBulletList(obs.improvement_areas, "No improvement suggestions."),
+      ])
+    );
+    analysisContentEl.appendChild(obsGrid);
+
+    const techSkills = explicit.technical_skills || {};
+    const skillsContent = [
+      renderSkillGroup("Programming Languages", techSkills.programming_languages),
+      renderSkillGroup("Frameworks & Libraries", techSkills.frameworks_libraries),
+      renderSkillGroup("Databases", techSkills.databases),
+      renderSkillGroup("Tools & Technologies", techSkills.tools_technologies),
+      renderSkillGroup("Other Technical Skills", techSkills.other_skills),
+    ].filter(Boolean);
+    if (!skillsContent.length) {
+      skillsContent.push(el("p", { className: "muted", textContent: "No explicit technical skills found." }));
+    }
+
+    const expIndicators = explicit.experience_indicators || {};
+    const expContent = [
+      el("div", { className: "muted" }, [
+        `Stated experience: ${expIndicators.stated_experience || "Not specified"} · Estimated level: `,
+        el("strong", { textContent: expIndicators.inferred_level || "unknown" }),
+        " (AI estimate)",
+      ]),
+      makeBulletList(explicit.work_experience, "No work experience entries extracted.", (w) =>
+        el("li", {}, [
+          el("strong", { textContent: `${w.role || "Role"} — ${w.company || "Company"}` }),
+          w.duration ? el("span", { className: "muted", textContent: ` (${w.duration})` }) : null,
+          w.evidence ? el("span", { className: "evidence-quote", textContent: `"${w.evidence}"` }) : null,
+        ])
+      ),
+      explicit.internships && explicit.internships.length
+        ? el("strong", { textContent: "Internships" })
+        : null,
+      explicit.internships && explicit.internships.length
+        ? makeBulletList(explicit.internships, "", (i) =>
+            el("li", { textContent: `${i.role || "Intern"} — ${i.company || ""} ${i.duration ? `(${i.duration})` : ""}` })
+          )
+        : null,
+    ].filter(Boolean);
+
+    const findingsGrid = el("div", { className: "analysis-grid" }, [
+      makeBox("Extracted Technical Skills (Explicit Findings)", skillsContent),
+      makeBox("Work History & Experience Level", expContent),
+    ]);
+    analysisContentEl.appendChild(findingsGrid);
+
+    const projectItems = [...(explicit.professional_projects || []), ...(explicit.academic_projects || [])];
+    const projectsEducationGrid = el("div", { className: "analysis-grid" }, [
+      makeBox("Projects & Domain Knowledge", [
+        makeBulletList(projectItems, "No projects extracted.", (p) =>
+          el("li", {}, [
+            el("strong", { textContent: p.title || "Project" }),
+            p.summary ? el("span", { className: "muted", textContent: ` — ${p.summary}` }) : null,
+          ])
+        ),
+        explicit.domain_knowledge && explicit.domain_knowledge.length
+          ? el("div", { className: "muted", textContent: `Domains: ${explicit.domain_knowledge.join(", ")}` })
+          : null,
+      ]),
+      makeBox("Education & Certifications", [
+        makeBulletList(explicit.education, "No education entries extracted.", (ed) =>
+          el("li", { textContent: `${ed.degree || "Degree"} ${ed.field_of_study ? `in ${ed.field_of_study} ` : ""}- ${ed.institution || "Institution"}` })
+        ),
+        explicit.certifications && explicit.certifications.length
+          ? makeBulletList(explicit.certifications, "", (c) =>
+              el("li", { textContent: `${c.name}${c.issuer ? ` (${c.issuer})` : ""}` })
+            )
+          : el("p", { className: "muted", textContent: "No certifications extracted." }),
+      ]),
+    ]);
+    analysisContentEl.appendChild(projectsEducationGrid);
+
+    const formatCmpItem = (entry) => el("li", { textContent: `[${entry.section}] ${entry.item}` });
+    const cmpGrid = el("div", { className: "analysis-grid" }, [
+      makeBox("Profile Comparison: Verified vs. Resume", [
+        cmp.has_verified_profile
+          ? null
+          : el("div", { className: "banner banner--info", textContent: "No Candidate Profile created yet. Items below are missing from your profile." }),
+        el("strong", { textContent: "Matching verified items" }),
+        makeBulletList(cmp.matching, "No matching items found yet.", formatCmpItem),
+        el("strong", { textContent: "In resume — missing from profile (requires confirmation)" }),
+        makeBulletList(cmp.in_resume_missing_from_profile, "No missing profile items detected.", formatCmpItem),
+        el("strong", { textContent: "In verified profile — absent from this resume" }),
+        makeBulletList(cmp.in_profile_absent_from_resume, "All verified profile items appear covered.", formatCmpItem),
+      ]),
+      makeBox("Conflicts & Clarification Required", [
+        el("strong", { textContent: "Conflicts with verified profile" }),
+        makeBulletList(cmp.conflicts, "No conflicts detected.", (c) =>
+          el("li", { textContent: `${c.field}: Profile="${c.profile_value}" vs Resume="${c.resume_value}"` })
+        ),
+        el("strong", { textContent: "Needs user confirmation / clarification" }),
+        makeBulletList(cmp.requires_clarification, "No unresolved clarifications flagged.", (q) =>
+          el("li", { textContent: `[${q.section}] ${q.item} — ${q.reason}` })
+        ),
+      ]),
+    ]);
+    analysisContentEl.appendChild(cmpGrid);
+  }
+
+  refreshAnalysisBtn.addEventListener("click", () => {
+    if (state.activeAnalysisResume) startAnalysis(state.activeAnalysisResume, { refresh: true });
+  });
+  document.getElementById("analysis-to-review-btn").addEventListener("click", () => {
+    if (state.activeAnalysisResume) openReview(state.activeAnalysisResume);
+  });
+  document.getElementById("close-analysis-btn").addEventListener("click", closeAnalysis);
 
   checkSession();
 })();

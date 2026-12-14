@@ -17,12 +17,14 @@ from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITestCase
 
+from apps.ai.types import AIProviderResult
 from apps.candidates.models import CandidateProfile, Certification, Education, Experience, Internship, Language, Project, Skill
 
-from .models import Resume, ResumeExtraction
+from .intelligence import redact_resume_pii
+from .models import Resume, ResumeExtraction, ResumeIntelligence
 from .parser import ResumeExtractionError, extract_text
 from .storage import LocalResumeStorage, ResumeStorageError, SupabaseResumeStorage, get_resume_storage
-from .tasks import process_resume_task
+from .tasks import analyze_resume_task, process_resume_task
 from .validators import sanitize_filename
 
 User = get_user_model()
@@ -678,3 +680,260 @@ class ResumeLibraryTests(APITestCase):
         self.assertEqual(Education.objects.filter(profile=profile).count(), 1)
         self.assertEqual(Experience.objects.filter(profile=profile).count(), 1)
         self.assertEqual(Project.objects.filter(profile=profile).count(), 1)
+
+
+def _valid_resume_intelligence_payload() -> dict:
+    return {
+        "explicit_findings": {
+            "technical_skills": {
+                "programming_languages": [{"name": "Python", "evidence": "Backend engineer focused on Python"}],
+                "frameworks_libraries": [{"name": "Django", "evidence": "Built REST APIs with Django"}],
+                "databases": [{"name": "PostgreSQL", "evidence": "Django and PostgreSQL"}],
+                "tools_technologies": [{"name": "Celery", "evidence": "Redis, Celery"}],
+                "other_skills": [],
+            },
+            "work_experience": [
+                {
+                    "company": "Acme Cloud",
+                    "role": "Backend Lead",
+                    "duration": "Jun 2023 - Present",
+                    "responsibilities": ["Built REST APIs with Django and PostgreSQL."],
+                    "achievements": [],
+                    "evidence": "Software Engineer at Acme Cloud | Jun 2023 - Present",
+                }
+            ],
+            "internships": [
+                {
+                    "company": "Beta Systems",
+                    "role": "Backend Intern",
+                    "duration": "Jan 2023 - May 2023",
+                    "responsibilities": ["Automated PDF extraction pipelines."],
+                    "evidence": "Backend Intern | Beta Systems | Jan 2023 - May 2023",
+                }
+            ],
+            "education": [
+                {
+                    "institution": "Pune Institute of Technology",
+                    "degree": "B.Tech",
+                    "field_of_study": "Computer Science",
+                    "duration": "Aug 2019 - May 2023",
+                    "evidence": "B.Tech in Computer Science | Pune Institute of Technology",
+                }
+            ],
+            "academic_projects": [],
+            "professional_projects": [
+                {
+                    "title": "HireFlow",
+                    "tech_stack": ["Python", "Django", "Celery"],
+                    "summary": "Automated job matching and resume library backend.",
+                    "evidence": "HireFlow | Python, Django, Celery",
+                }
+            ],
+            "certifications": [
+                {"name": "AWS Certified Developer", "issuer": "Amazon Web Services", "evidence": "AWS Certified Developer"}
+            ],
+            "responsibilities_overview": ["Design backend APIs and background tasks"],
+            "domain_knowledge": ["Distributed task queues"],
+            "achievements": [],
+            "experience_indicators": {
+                "stated_experience": "Since Jun 2023",
+                "inferred_level": "junior",
+                "evidence": "Jun 2023 - Present",
+            },
+        },
+        "ai_observations": {
+            "professional_summary": "Backend-oriented engineer experienced with Python, Django, PostgreSQL, and Celery.",
+            "technical_strengths": [
+                {"strength": "Async backend workflows", "basis": "explicit", "evidence": "Redis, Celery"}
+            ],
+            "experience_summary": "Industry backend engineering experience plus prior internship.",
+            "project_summary": "Built HireFlow distributed resume platform.",
+            "education_summary": "B.Tech in Computer Science.",
+            "potential_skill_gaps": ["Automated cloud deployment details not specified"],
+            "missing_or_unclear_info": ["Measurable impact metrics on REST APIs"],
+            "improvement_areas": ["Quantify performance or latency metrics under Acme Cloud"],
+            "completeness_assessment": {"level": "high", "notes": "Covers education, skills, internship, and work history."},
+        },
+        "confirmation_needed": [
+            {"item": "Acme Cloud exact role title", "section": "experience", "reason": "Verify official title before adding to profile"}
+        ],
+    }
+
+
+@override_settings(GEMINI_API_KEY="AIzaTestKeyForResumesUnitSuite1234567", GROQ_API_KEY="")
+class ResumeIntelligenceTests(APITestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.override = override_settings(PRIVATE_STORAGE_ROOT=Path(self.temp_dir.name))
+        self.override.enable()
+
+        self.user_a = User.objects.create_user(email="intel.a@example.com", password="StrongPassword!1", is_email_verified=True)
+        self.user_b = User.objects.create_user(email="intel.b@example.com", password="StrongPassword!2", is_email_verified=True)
+        self.list_url = reverse("resume-list-create")
+
+    def tearDown(self):
+        self.override.disable()
+        self.temp_dir.cleanup()
+
+    def _upload_and_parse(self, user, text: str = SAMPLE_RESUME_TEXT) -> str:
+        self.client.force_authenticate(user=user)
+        uploaded = SimpleUploadedFile("resume.pdf", _make_pdf_bytes(text), content_type="application/pdf")
+        with patch("apps.resumes.tasks.process_resume_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            res = self.client.post(self.list_url, {"file": uploaded}, format="multipart")
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        resume_id = res.json()["id"]
+        self.assertEqual(process_resume_task(resume_id), "completed")
+        return resume_id
+
+    def test_pii_redaction_strips_contact_fields_before_ai(self):
+        resume_id = self._upload_and_parse(self.user_a)
+        extraction = ResumeExtraction.objects.get(resume_id=resume_id)
+        redacted = redact_resume_pii(extraction.raw_text, extraction=extraction)
+        self.assertNotIn("jane.doe@example.com", redacted)
+        self.assertNotIn("9876543210", redacted)
+        self.assertNotIn("linkedin.com/in/janedoe", redacted.lower())
+        self.assertNotIn("github.com/janedoe", redacted.lower())
+        self.assertNotIn("Jane Doe", redacted)
+        self.assertIn("[REDACTED_EMAIL]", redacted)
+        self.assertIn("[REDACTED_PHONE]", redacted)
+
+    def test_analysis_requires_completed_non_empty_extraction_and_user_isolation(self):
+        # Pending resume rejected
+        self.client.force_authenticate(user=self.user_a)
+        uploaded = SimpleUploadedFile("pending.pdf", _make_pdf_bytes(), content_type="application/pdf")
+        with patch("apps.resumes.tasks.process_resume_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            pending_id = self.client.post(self.list_url, {"file": uploaded}, format="multipart").json()["id"]
+
+        res_pending = self.client.post(reverse("resume-analysis", args=[pending_id]), {}, format="json")
+        self.assertEqual(res_pending.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Completed resume with too-short raw text rejected cleanly
+        short_id = self._upload_and_parse(self.user_a, text="Too short.")
+        res_short = self.client.post(reverse("resume-analysis", args=[short_id]), {}, format="json")
+        self.assertEqual(res_short.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Cross-user isolation enforced
+        valid_id = self._upload_and_parse(self.user_a)
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(self.client.get(reverse("resume-analysis", args=[valid_id])).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.post(reverse("resume-analysis", args=[valid_id]), {}, format="json").status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_resume_intelligence_workflow_profile_comparison_dedup_and_stale_invalidation(self):
+        profile = CandidateProfile.objects.create(
+            user=self.user_a,
+            full_name="Jane Doe",
+            contact_email="verified.different@example.com",
+        )
+        Skill.objects.create(profile=profile, name="Python", category=Skill.CATEGORY_TECHNICAL)
+        Skill.objects.create(profile=profile, name="Go", category=Skill.CATEGORY_TECHNICAL)
+        Experience.objects.create(profile=profile, company_name="Acme Cloud", role_title="Software Engineer")
+
+        resume_id = self._upload_and_parse(self.user_a)
+        analysis_url = reverse("resume-analysis", args=[resume_id])
+
+        # Trigger analysis queues once
+        with patch("apps.resumes.tasks.analyze_resume_task.delay") as mock_delay, self.captureOnCommitCallbacks(execute=True):
+            start_res = self.client.post(analysis_url, {}, format="json")
+        self.assertEqual(start_res.status_code, status.HTTP_202_ACCEPTED)
+        intel_id = start_res.json()["id"]
+        mock_delay.assert_called_once_with(intel_id, force=False)
+
+        # Duplicate click while pending skips re-queueing
+        with patch("apps.resumes.tasks.analyze_resume_task.delay") as dup_delay, self.captureOnCommitCallbacks(execute=True):
+            dup_res = self.client.post(analysis_url, {}, format="json")
+        self.assertEqual(dup_res.status_code, status.HTTP_202_ACCEPTED)
+        dup_delay.assert_not_called()
+
+        captured_prompts = []
+
+        def fake_generate(req):
+            captured_prompts.append(req.user_prompt)
+            return AIProviderResult(
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                raw_text=json.dumps(_valid_resume_intelligence_payload()),
+                input_tokens=300,
+                output_tokens=220,
+                total_tokens=520,
+            )
+
+        with patch("apps.ai.providers.GeminiProvider.generate", side_effect=fake_generate):
+            self.assertEqual(analyze_resume_task(intel_id), "completed")
+
+        # Verify PII never leaked into AI prompt and verified profile remained untouched
+        self.assertNotIn("jane.doe@example.com", captured_prompts[0])
+        profile.refresh_from_db()
+        self.assertEqual(profile.contact_email, "verified.different@example.com")
+        self.assertEqual(list(Skill.objects.filter(profile=profile).values_list("name", flat=True)), ["Go", "Python"])
+
+        get_res = self.client.get(analysis_url)
+        self.assertEqual(get_res.status_code, status.HTTP_200_OK)
+        body = get_res.json()
+        self.assertEqual(body["status"], ResumeIntelligence.STATUS_COMPLETED)
+        self.assertFalse(body["is_stale"])
+
+        cmp_data = body["profile_comparison"]
+        self.assertTrue(cmp_data["has_verified_profile"])
+        self.assertTrue(any(m["item"] == "Python" for m in cmp_data["matching"]))
+        self.assertTrue(any(m["item"] == "Django" for m in cmp_data["in_resume_missing_from_profile"]))
+        self.assertTrue(any(m["item"] == "Go" for m in cmp_data["in_profile_absent_from_resume"]))
+        self.assertTrue(any("Acme Cloud" in c["field"] for c in cmp_data["conflicts"]))
+        self.assertTrue(any(c["field"] == "contact_email" for c in cmp_data["conflicts"]))
+
+        extraction = ResumeExtraction.objects.get(resume_id=resume_id)
+        extraction.uncertain_fields = [{"field": "location", "reason": "Verify city/country."}]
+        extraction.save(update_fields=["uncertain_fields"])
+        clarify_items = self.client.get(analysis_url).json()["profile_comparison"]["requires_clarification"]
+        self.assertTrue(any(c["section"] == "extraction" and c["item"] == "location" for c in clarify_items))
+        self.assertFalse(any("{'field':" in c["item"] for c in clarify_items))
+
+        # Completed non-stale repeated POST reuses existing analysis
+        with patch("apps.resumes.tasks.analyze_resume_task.delay") as no_delay, self.captureOnCommitCallbacks(execute=True):
+            reuse_res = self.client.post(analysis_url, {}, format="json")
+        self.assertEqual(reuse_res.status_code, status.HTTP_200_OK)
+        no_delay.assert_not_called()
+
+        # Simulated resume content change marks analysis stale and forces new run on POST
+        extraction = ResumeExtraction.objects.get(resume_id=resume_id)
+        extraction.raw_text = extraction.raw_text + "\nAdded Kafka and Terraform experience."
+        extraction.save(update_fields=["raw_text"])
+
+        stale_get = self.client.get(analysis_url)
+        self.assertTrue(stale_get.json()["is_stale"])
+
+        with patch("apps.resumes.tasks.analyze_resume_task.delay") as stale_delay, self.captureOnCommitCallbacks(execute=True):
+            retrigger = self.client.post(analysis_url, {}, format="json")
+        self.assertEqual(retrigger.status_code, status.HTTP_202_ACCEPTED)
+        stale_delay.assert_called_once_with(intel_id, force=True)
+
+    def test_malformed_ai_response_and_timeout_fail_safely_and_allow_refresh(self):
+        resume_id = self._upload_and_parse(self.user_a)
+        analysis_url = reverse("resume-analysis", args=[resume_id])
+
+        with patch("apps.resumes.tasks.analyze_resume_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            intel_id = self.client.post(analysis_url, {}, format="json").json()["id"]
+
+        with patch(
+            "apps.ai.providers.GeminiProvider.generate",
+            return_value=AIProviderResult(
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                raw_text='{"explicit_findings": {}}',
+            ),
+        ):
+            self.assertEqual(analyze_resume_task(intel_id), "failed")
+
+        failed = ResumeIntelligence.objects.get(pk=intel_id)
+        self.assertEqual(failed.status, ResumeIntelligence.STATUS_FAILED)
+        self.assertIn("missed required fields", failed.error_message)
+
+        with patch("apps.resumes.tasks.run_resume_intelligence", side_effect=SoftTimeLimitExceeded()):
+            self.assertEqual(analyze_resume_task(intel_id), "failed")
+        failed.refresh_from_db()
+        self.assertIn("timed out", failed.error_message)
+
+        with patch("apps.resumes.tasks.analyze_resume_task.delay") as retry_delay, self.captureOnCommitCallbacks(execute=True):
+            refresh_res = self.client.post(analysis_url, {"refresh": True}, format="json")
+        self.assertEqual(refresh_res.status_code, status.HTTP_202_ACCEPTED)
+        retry_delay.assert_called_once_with(intel_id, force=True)
+

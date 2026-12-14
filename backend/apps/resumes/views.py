@@ -10,19 +10,22 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Resume, ResumeExtraction
+from .intelligence import MIN_RESUME_ANALYSIS_CHARS
+from .models import Resume, ResumeExtraction, ResumeIntelligence
 from .profile_sync import confirm_resume_to_profile
 from .serializers import (
+    ResumeAnalysisStartSerializer,
     ResumeConfirmProfileSerializer,
     ResumeDetailSerializer,
     ResumeExtractionSerializer,
     ResumeExtractionUpdateSerializer,
+    ResumeIntelligenceSerializer,
     ResumeListSerializer,
     ResumeRenameSerializer,
     ResumeUploadSerializer,
 )
 from .storage import ResumeStorageError, build_storage_key, get_resume_storage
-from .tasks import enqueue_resume_processing
+from .tasks import enqueue_resume_analysis, enqueue_resume_processing
 from .validators import ALLOWED_MIME_TYPES
 
 logger = logging.getLogger(__name__)
@@ -30,7 +33,7 @@ User = get_user_model()
 
 
 def _get_user_resume(user, resume_id):
-    return get_object_or_404(Resume.objects.select_related("extraction"), pk=resume_id, user=user)
+    return get_object_or_404(Resume.objects.select_related("extraction", "intelligence"), pk=resume_id, user=user)
 
 
 def _get_user_extraction(user, resume_id):
@@ -46,7 +49,7 @@ class ResumeListCreateView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def get(self, request):
-        resumes = Resume.objects.filter(user=request.user)
+        resumes = Resume.objects.filter(user=request.user).select_related("extraction", "intelligence")
         return Response(ResumeListSerializer(resumes, many=True).data)
 
     def post(self, request):
@@ -229,3 +232,68 @@ class ResumeSetPreferredView(APIView):
                 resume.save(update_fields=["is_preferred", "updated_at"])
 
         return Response(ResumeListSerializer(resume).data)
+
+
+class ResumeAnalysisView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, resume_id):
+        resume = _get_user_resume(request.user, resume_id)
+        intelligence = getattr(resume, "intelligence", None)
+        if intelligence is None:
+            return Response(
+                {"detail": "Resume intelligence analysis has not been run yet."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(ResumeIntelligenceSerializer(intelligence).data)
+
+    def post(self, request, resume_id):
+        serializer = ResumeAnalysisStartSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        refresh = serializer.validated_data["refresh"]
+
+        with transaction.atomic():
+            resume = get_object_or_404(
+                Resume.objects.select_for_update(of=("self",)).select_related("extraction"),
+                pk=resume_id,
+                user=request.user,
+            )
+            if resume.processing_status != Resume.STATUS_COMPLETED:
+                return Response(
+                    {"detail": "Resume text extraction must complete before AI analysis can run."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            extraction = getattr(resume, "extraction", None)
+            raw_text = (extraction.raw_text or "").strip() if extraction else ""
+            if len(raw_text) < MIN_RESUME_ANALYSIS_CHARS:
+                return Response(
+                    {"detail": "Extracted resume text is empty or too short for AI analysis."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            intelligence = ResumeIntelligence.objects.select_for_update().filter(resume=resume).first()
+            if intelligence is not None:
+                if intelligence.status in {ResumeIntelligence.STATUS_PENDING, ResumeIntelligence.STATUS_PROCESSING}:
+                    return Response(ResumeIntelligenceSerializer(intelligence).data, status=status.HTTP_202_ACCEPTED)
+                if (
+                    intelligence.status == ResumeIntelligence.STATUS_COMPLETED
+                    and not refresh
+                    and not intelligence.is_stale
+                ):
+                    return Response(ResumeIntelligenceSerializer(intelligence).data, status=status.HTTP_200_OK)
+
+                intelligence.status = ResumeIntelligence.STATUS_PENDING
+                intelligence.error_message = ""
+                intelligence.save(update_fields=["status", "error_message", "updated_at"])
+                force_run = True
+            else:
+                intelligence = ResumeIntelligence.objects.create(
+                    resume=resume,
+                    status=ResumeIntelligence.STATUS_PENDING,
+                )
+                force_run = False
+
+            enqueue_resume_analysis(str(intelligence.id), force=force_run)
+
+        return Response(ResumeIntelligenceSerializer(intelligence).data, status=status.HTTP_202_ACCEPTED)

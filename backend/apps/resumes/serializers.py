@@ -2,7 +2,8 @@ from pathlib import Path
 
 from rest_framework import serializers
 
-from .models import Resume, ResumeExtraction
+from .intelligence import compare_analysis_with_profile
+from .models import Resume, ResumeExtraction, ResumeIntelligence
 from .profile_sync import detect_profile_conflicts
 from .validators import validate_resume_upload
 
@@ -58,6 +59,9 @@ class ResumeUploadSerializer(serializers.Serializer):
 
 
 class ResumeListSerializer(serializers.ModelSerializer):
+    intelligence_status = serializers.SerializerMethodField()
+    intelligence_stale = serializers.SerializerMethodField()
+
     class Meta:
         model = Resume
         fields = (
@@ -69,11 +73,21 @@ class ResumeListSerializer(serializers.ModelSerializer):
             "processing_status",
             "processing_error",
             "is_preferred",
+            "intelligence_status",
+            "intelligence_stale",
             "uploaded_at",
             "parsed_at",
             "updated_at",
         )
         read_only_fields = fields
+
+    def get_intelligence_status(self, obj: Resume) -> str | None:
+        intelligence = getattr(obj, "intelligence", None)
+        return intelligence.status if intelligence is not None else None
+
+    def get_intelligence_stale(self, obj: Resume) -> bool:
+        intelligence = getattr(obj, "intelligence", None)
+        return bool(intelligence.is_stale) if intelligence is not None else False
 
 
 class ResumeRenameSerializer(serializers.ModelSerializer):
@@ -152,3 +166,44 @@ class ResumeConfirmProfileSerializer(serializers.Serializer):
         default=list,
     )
     overwrite_existing = serializers.BooleanField(required=False, default=False)
+
+
+class ResumeIntelligenceSerializer(serializers.ModelSerializer):
+    resume_id = serializers.UUIDField(read_only=True)
+    is_stale = serializers.BooleanField(read_only=True)
+    profile_comparison = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ResumeIntelligence
+        fields = (
+            "id",
+            "resume_id",
+            "status",
+            "error_message",
+            "content_hash",
+            "is_stale",
+            "prompt_version",
+            "ai_provider",
+            "ai_model",
+            "cache_hit",
+            "fallback_used",
+            "analysis_data",
+            "profile_comparison",
+            "analyzed_at",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+    def get_profile_comparison(self, obj: ResumeIntelligence) -> dict | None:
+        if obj.status != ResumeIntelligence.STATUS_COMPLETED:
+            return None
+        return compare_analysis_with_profile(
+            obj.analysis_data,
+            getattr(obj.resume, "extraction", None),
+            obj.resume.user,
+        )
+
+
+class ResumeAnalysisStartSerializer(serializers.Serializer):
+    refresh = serializers.BooleanField(required=False, default=False)

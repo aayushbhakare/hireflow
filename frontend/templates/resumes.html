@@ -168,6 +168,26 @@
         </div>
       </form>
     </section>
+
+    <section id="analysis-panel" class="panel hidden">
+      <div class="section-header">
+        <div>
+          <h2 id="analysis-heading">Resume Intelligence</h2>
+          <p class="muted">
+            Structured AI breakdown distinguishing extracted findings, AI observations, and verified Candidate Profile facts.
+          </p>
+        </div>
+        <div class="action-row">
+          <button id="refresh-analysis-btn" type="button" class="btn btn-secondary btn-sm">Refresh Analysis</button>
+          <button id="analysis-to-review-btn" type="button" class="btn btn-secondary btn-sm">Review &amp; Confirm Profile</button>
+          <button id="close-analysis-btn" type="button" class="btn btn-secondary btn-sm">Close</button>
+        </div>
+      </div>
+
+      <div id="analysis-meta" class="badge-row" style="margin-bottom: 0.75rem;"></div>
+      <div id="analysis-status-box"></div>
+      <div id="analysis-content"></div>
+    </section>
   </section>
 {% endblock %}
 

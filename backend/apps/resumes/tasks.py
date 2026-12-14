@@ -5,7 +5,10 @@ from celery.exceptions import SoftTimeLimitExceeded
 from django.db import transaction
 from django.utils import timezone
 
-from .models import Resume, ResumeExtraction
+from apps.ai.types import AIServiceError, safe_ai_error_message
+
+from .intelligence import ResumeIntelligenceError, run_resume_intelligence
+from .models import Resume, ResumeExtraction, ResumeIntelligence
 from .parser import PARSER_VERSION, ResumeExtractionError, extract_text, parse_resume_text
 from .storage import ResumeStorageError, get_resume_storage
 
@@ -93,12 +96,94 @@ def _mark_failed(resume_id: str, reason: str) -> None:
     )
 
 
-def enqueue_resume_processing(resume_id: str) -> None:
+def _mark_analysis_failed(intelligence_id: str, reason: str) -> None:
+    ResumeIntelligence.objects.filter(pk=intelligence_id).update(
+        status=ResumeIntelligence.STATUS_FAILED,
+        error_message=reason[:255],
+        updated_at=timezone.now(),
+    )
+
+
+@shared_task(
+    bind=True,
+    max_retries=1,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=45,
+    time_limit=60,
+)
+def analyze_resume_task(self, intelligence_id: str, force: bool = False) -> str:
+    with transaction.atomic():
+        intelligence = (
+            ResumeIntelligence.objects.select_for_update(of=("self",))
+            .select_related("resume", "resume__user", "resume__extraction")
+            .filter(pk=intelligence_id)
+            .first()
+        )
+        if intelligence is None:
+            return "missing"
+        if intelligence.status == ResumeIntelligence.STATUS_PROCESSING:
+            return "skipped"
+        if intelligence.status == ResumeIntelligence.STATUS_COMPLETED and not force and not intelligence.is_stale:
+            return "skipped"
+        intelligence.status = ResumeIntelligence.STATUS_PROCESSING
+        intelligence.error_message = ""
+        intelligence.save(update_fields=["status", "error_message", "updated_at"])
+
+    try:
+        response, content_hash = run_resume_intelligence(intelligence)
+    except SoftTimeLimitExceeded:
+        logger.warning("Resume intelligence timed out for intelligence_id=%s", intelligence_id)
+        _mark_analysis_failed(intelligence_id, "Resume analysis timed out.")
+        return "failed"
+    except ResumeIntelligenceError as exc:
+        logger.info("Resume intelligence skipped for intelligence_id=%s: %s", intelligence_id, exc)
+        _mark_analysis_failed(intelligence_id, str(exc)[:255])
+        return "failed"
+    except AIServiceError as exc:
+        logger.warning("Resume intelligence AI failure for intelligence_id=%s category=%s", intelligence_id, exc.category)
+        _mark_analysis_failed(intelligence_id, safe_ai_error_message(exc))
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error during resume analysis intelligence_id=%s", intelligence_id)
+        _mark_analysis_failed(intelligence_id, "Unexpected error while analyzing resume.")
+        return "failed"
+
+    ResumeIntelligence.objects.filter(pk=intelligence_id).update(
+        status=ResumeIntelligence.STATUS_COMPLETED,
+        error_message="",
+        content_hash=content_hash,
+        prompt_version=response.prompt_version,
+        ai_provider=response.provider,
+        ai_model=response.model_id,
+        cache_hit=response.cache_hit,
+        fallback_used=response.fallback_used,
+        analysis_data=response.data,
+        analyzed_at=timezone.now(),
+        updated_at=timezone.now(),
+    )
+    return "completed"
+
+
+def _enqueue_on_commit(task_call, obj_id: str, fail_fn, label: str) -> None:
     def _dispatch():
         try:
-            process_resume_task.delay(resume_id)
+            task_call()
         except Exception:
-            logger.exception("Failed to enqueue background processing for resume_id=%s", resume_id)
-            _mark_failed(resume_id, "Background processing queue is unavailable. Retry when worker/broker is ready.")
+            logger.exception("Failed to enqueue background task for %s=%s", label, obj_id)
+            fail_fn(obj_id, "Background processing queue is unavailable. Retry when worker/broker is ready.")
 
     transaction.on_commit(_dispatch)
+
+
+def enqueue_resume_processing(resume_id: str) -> None:
+    _enqueue_on_commit(lambda: process_resume_task.delay(resume_id), resume_id, _mark_failed, "resume_id")
+
+
+def enqueue_resume_analysis(intelligence_id: str, *, force: bool = False) -> None:
+    _enqueue_on_commit(
+        lambda: analyze_resume_task.delay(intelligence_id, force=force),
+        intelligence_id,
+        _mark_analysis_failed,
+        "intelligence_id",
+    )
