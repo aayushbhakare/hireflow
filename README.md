@@ -2,7 +2,7 @@
 
 Job discovery, fit evaluation, and application automation platform built as a modular Django monolith with isolated background and browser workers.
 
-Current status: **Phase 5 (Central AI Foundation)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing, Job Preferences, encrypted Portal Connection management, and a centralized Gemini/Groq AI service with structured output validation, rate limits, caching, and usage monitoring.
+Current status: **Phase 7 (Job Discovery and Connectors)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing and Resume Intelligence, Job Preferences, encrypted Portal Connection management, a centralized Gemini/Groq AI service, structured Job Description Analysis, and source-modular Job Discovery with deduplication and separated application destinations.
 
 ## Stack
 
@@ -27,6 +27,7 @@ HireFlow/
 │   ├── requirements.txt
 │   └── verify_setup.py
 ├── docs/
+│   ├── DISCOVERY_AND_CONNECTORS.md
 │   └── SETUP.md
 ├── frontend/
 │   ├── static/
@@ -84,7 +85,7 @@ HireFlow/
    python backend/manage.py runserver
    ```
 
-   Verify `http://127.0.0.1:8000/` (Overview), `/login/`, `/profile/`, `/resumes/`, `/preferences/`, `/portals/`, `/ai/`, and `/api/health/`.
+   Verify `http://127.0.0.1:8000/` (Overview), `/login/`, `/profile/`, `/resumes/`, `/jobs/discover/`, `/jobs/analyze/`, `/preferences/`, `/portals/`, `/ai/`, and `/api/health/`.
 
 5. **Start isolated Redis and Celery:**
 
@@ -92,6 +93,12 @@ HireFlow/
    ./scripts/start_redis.sh --daemonize yes
    redis-cli -p 6380 ping
    celery --workdir backend -A config worker -l info
+   ```
+
+   For scheduled job discovery, run Celery Beat as well:
+
+   ```bash
+   celery --workdir backend -A config beat -l info
    ```
 
 6. **Set up the isolated browser worker:**
@@ -104,10 +111,11 @@ HireFlow/
    python browser_worker/verify_setup.py
    ```
 
-## Phase 6 Features
+## Phase 6 & 7 Features
 
 - **Resume Intelligence (`/resumes/`):** Runs AI analysis on extracted resume text (via Celery and the central `AIService`), separating explicit findings, AI observations, and unverified profile comparison highlights (`matching`, `missing from profile`, `absent from resume`, `conflicts`, `clarifications`).
 - **Job Description Analysis (`/jobs/analyze/`):** Extracts structured requirements from pasted or connector-supplied job descriptions (`mandatory`, `preferred`, `informational`, `unknown`) with supporting evidence quotes, deduplicates repeated descriptions per user, and preserves missing details as `unknown`.
+- **Job Discovery and Connectors (`/jobs/discover/`):** Discovers listings asynchronously from modular sources (`remotive` public API, `company_portal` Greenhouse/Lever/JSON-LD boards, session-assisted `naukri`, plus honest unsupported indicators for `wellfound`, `instahyre`, `linkedin`, and `indeed`), deduplicates jobs across portals, preserves missing fields as unknown, and tracks discovery sources separately from resolved application destinations. See [docs/DISCOVERY_AND_CONNECTORS.md](docs/DISCOVERY_AND_CONNECTORS.md).
 
 ## Troubleshooting
 

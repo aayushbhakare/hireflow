@@ -1,0 +1,218 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Job Discovery — HireFlow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-gate" class="panel hidden">
+    <h1 class="page-title">Sign in required</h1>
+    <p class="page-subtitle">Please sign in to discover, normalize, and inspect job listings from supported sources.</p>
+    <div class="action-row" style="margin-top: 1rem;">
+      <a href="/login/?next=/jobs/discover/" class="btn btn-primary">Sign In</a>
+      <a href="/register/" class="btn btn-secondary">Create Account</a>
+    </div>
+  </section>
+
+  <section id="discover-workspace" class="hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Job Discovery &amp; Connectors</h1>
+        <p class="page-subtitle">
+          Discover normalized, deduplicated jobs from verified public APIs and configured company career boards. Discovery source and application destination are stored separately.
+        </p>
+      </div>
+      <div class="action-row">
+        <button id="discover-now-btn" type="button" class="btn btn-primary">Discover Jobs</button>
+        <button id="refresh-dashboard-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+      </div>
+    </div>
+
+    <div id="reconnection-alert-banner" class="banner banner--warning hidden"></div>
+
+    <div class="summary-grid">
+      <div class="stat-card">
+        <span class="stat-label">Automated Sources</span>
+        <span id="stat-sources-supported" class="stat-value">0</span>
+        <span id="stat-sources-meta" class="stat-meta">Loading connector catalog...</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Last Discovery</span>
+        <span id="stat-last-run" class="stat-value">Never</span>
+        <span id="stat-last-status" class="stat-meta">No completed runs yet</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Scheduled Discovery</span>
+        <span id="stat-next-run" class="stat-value">Paused</span>
+        <span id="stat-schedule-meta" class="stat-meta">Configure schedule below</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Discovered Jobs</span>
+        <span id="stat-total-jobs" class="stat-value">0</span>
+        <span class="stat-meta">Canonical deduplicated listings</span>
+      </div>
+    </div>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Discovery Schedule &amp; Source Selection</h2>
+          <p class="muted">Choose which sources run manually or on schedule. Unsupported portals are shown honestly below and never run automatically.</p>
+        </div>
+        <div class="action-row">
+          <button id="pause-schedule-btn" type="button" class="btn btn-secondary btn-sm">Pause</button>
+          <button id="resume-schedule-btn" type="button" class="btn btn-secondary btn-sm">Resume</button>
+        </div>
+      </div>
+
+      <form id="schedule-form" class="stack-form">
+        <div>
+          <span class="meta-kv-label" style="margin-bottom: 0.4rem;">Sources to search</span>
+          <div id="source-selector-group" class="pill-group"></div>
+        </div>
+
+        <div class="form-grid">
+          <label>
+            Schedule interval
+            <select name="interval_minutes">
+              <option value="60">Every 1 hour</option>
+              <option value="360">Every 6 hours</option>
+              <option value="720">Every 12 hours</option>
+              <option value="1440">Every 24 hours</option>
+            </select>
+          </label>
+          <label>
+            Company career board URLs (one public HTTPS URL per line)
+            <textarea
+              name="company_urls"
+              rows="3"
+              placeholder="https://boards.greenhouse.io/company&#10;https://jobs.lever.co/company"
+            ></textarea>
+          </label>
+        </div>
+
+        <div class="section-header">
+          <label class="checkbox-row">
+            <input type="checkbox" name="run_ai_analysis" checked>
+            Automatically run Phase 6 Job Description Analysis on new descriptions
+          </label>
+          <button id="save-schedule-btn" type="submit" class="btn btn-primary btn-sm">Save Discovery Settings</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <h2>Latest Discovery Report</h2>
+        <span id="run-progress-badge" class="badge">Idle</span>
+      </div>
+      <div id="latest-run-empty" class="empty-state">No discovery runs started yet. Click "Discover Jobs" above to run your first search.</div>
+      <div id="latest-run-body" class="hidden">
+        <div id="latest-run-summary" class="meta-kv" style="margin-bottom: 0.85rem;"></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Status</th>
+                <th>Retrieved</th>
+                <th>New</th>
+                <th>Updated</th>
+                <th>Duplicates</th>
+                <th>Skipped</th>
+                <th>Missing Desc</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="run-sources-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Discovered Job Listings</h2>
+          <p class="muted">Factual search and filter controls only. Missing details remain marked unknown without fabrication.</p>
+        </div>
+        <span id="jobs-count-label" class="muted"></span>
+      </div>
+
+      <form id="jobs-filter-form" class="form-grid" style="margin-bottom: 1rem;">
+        <label>Keyword <input type="text" name="q" placeholder="Title, company, description"></label>
+        <label>
+          Source
+          <select name="source">
+            <option value="">All sources</option>
+            <option value="remotive">Remotive</option>
+            <option value="company_portal">Company Career Portals</option>
+            <option value="naukri">Naukri</option>
+          </select>
+        </label>
+        <label>Company <input type="text" name="company" placeholder="Company name"></label>
+        <label>Location <input type="text" name="location" placeholder="City, country, or filter text"></label>
+        <label>
+          Work arrangement
+          <select name="work_arrangement">
+            <option value="">Any</option>
+            <option value="remote">Remote</option>
+            <option value="hybrid">Hybrid</option>
+            <option value="onsite">On-site</option>
+            <option value="unknown">Unknown</option>
+          </select>
+        </label>
+        <label>
+          Employment type
+          <select name="employment_type">
+            <option value="">Any</option>
+            <option value="full_time">Full-time</option>
+            <option value="part_time">Part-time</option>
+            <option value="contract">Contract</option>
+            <option value="internship">Internship</option>
+            <option value="freelance">Freelance</option>
+            <option value="unknown">Unknown</option>
+          </select>
+        </label>
+        <label>
+          Description
+          <select name="description_status">
+            <option value="">All</option>
+            <option value="available">Available</option>
+            <option value="missing">Missing</option>
+          </select>
+        </label>
+        <div class="action-row" style="align-items: flex-end;">
+          <button type="submit" class="btn btn-primary btn-sm">Apply Filters</button>
+          <button id="clear-filters-btn" type="button" class="btn btn-secondary btn-sm">Clear</button>
+        </div>
+      </form>
+
+      <div id="jobs-loading" class="muted hidden">Loading discovered jobs...</div>
+      <div id="jobs-empty" class="empty-state hidden">No matching job listings discovered yet.</div>
+      <div id="jobs-list" class="card-stack"></div>
+
+      <div id="jobs-pagination" class="section-header hidden" style="margin-top: 1rem;">
+        <button id="jobs-prev-btn" type="button" class="btn btn-secondary btn-sm">Previous</button>
+        <span id="jobs-page-label" class="muted"></span>
+        <button id="jobs-next-btn" type="button" class="btn btn-secondary btn-sm">Next</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Connector &amp; Portal Capabilities</h2>
+          <p class="muted">Honest verification of supported discovery capabilities and access limitations across sources.</p>
+        </div>
+        <a href="/portals/" class="btn btn-secondary btn-sm">Manage Portal Sessions</a>
+      </div>
+      <div id="connectors-grid" class="portal-grid"></div>
+    </section>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/jobs_discover.js' %}"></script>
+{% endblock %}

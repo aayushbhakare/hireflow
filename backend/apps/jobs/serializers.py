@@ -1,7 +1,19 @@
 from rest_framework import serializers
 
+from apps.portals.services import reject_forbidden_secret_keys
+
 from .analyzer import JobDescriptionInputError, validate_job_description_text
-from .models import JobDescriptionAnalysis
+from .connectors import CONNECTOR_REGISTRY
+from .discovery import validate_company_urls
+from .models import (
+    CanonicalJob,
+    DiscoveryRun,
+    DiscoverySchedule,
+    DiscoverySourceResult,
+    JobDescriptionAnalysis,
+    JobSourceListing,
+)
+from .network import UnsafeURLError
 
 
 class JobDescriptionSubmitSerializer(serializers.Serializer):
@@ -50,5 +62,221 @@ class JobDescriptionDetailSerializer(JobDescriptionListSerializer):
             "prompt_version",
             "fallback_used",
             "structured_data",
+        )
+        read_only_fields = fields
+
+
+class DiscoveryScheduleSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DiscoverySchedule
+        fields = (
+            "id",
+            "is_enabled",
+            "interval_minutes",
+            "enabled_sources",
+            "source_configs",
+            "run_ai_analysis",
+            "last_run_at",
+            "last_success_at",
+            "next_run_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "last_run_at", "last_success_at", "next_run_at", "updated_at")
+
+    def validate_interval_minutes(self, value: int) -> int:
+        if value < DiscoverySchedule.MIN_INTERVAL_MINUTES or value > DiscoverySchedule.MAX_INTERVAL_MINUTES:
+            raise serializers.ValidationError(
+                f"Interval must be between {DiscoverySchedule.MIN_INTERVAL_MINUTES} and {DiscoverySchedule.MAX_INTERVAL_MINUTES} minutes."
+            )
+        return value
+
+    def validate_enabled_sources(self, value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError("enabled_sources must be a list of source keys.")
+        cleaned = []
+        for item in value:
+            key = str(item or "").strip()
+            if key not in CONNECTOR_REGISTRY:
+                raise serializers.ValidationError(f"Unsupported discovery source '{key}'.")
+            if key not in cleaned:
+                cleaned.append(key)
+        return cleaned
+
+    def validate_source_configs(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("source_configs must be a JSON object.")
+        reject_forbidden_secret_keys(value)
+
+        allowed_sources = {"company_portal"}
+        unknown = set(value.keys()) - allowed_sources
+        if unknown:
+            raise serializers.ValidationError(f"Unsupported source configuration keys: {', '.join(sorted(unknown))}")
+
+        cleaned: dict = {}
+        if "company_portal" in value:
+            cfg = value["company_portal"]
+            if not isinstance(cfg, dict):
+                raise serializers.ValidationError("company_portal configuration must be an object.")
+            raw_urls = cfg.get("urls", [])
+            if not isinstance(raw_urls, list):
+                raise serializers.ValidationError("company_portal.urls must be a list of HTTPS URLs.")
+            try:
+                cleaned["company_portal"] = {"urls": validate_company_urls(raw_urls)}
+            except UnsafeURLError as exc:
+                raise serializers.ValidationError({"company_portal": str(exc)}) from exc
+        return cleaned
+
+
+class DiscoveryRunTriggerSerializer(serializers.Serializer):
+    sources = serializers.ListField(
+        child=serializers.CharField(max_length=32),
+        required=False,
+        allow_empty=False,
+    )
+
+    def validate_sources(self, value: list[str]) -> list[str]:
+        cleaned = []
+        for raw in value:
+            key = raw.strip()
+            if key not in CONNECTOR_REGISTRY:
+                raise serializers.ValidationError(f"Unsupported discovery source '{key}'.")
+            if key not in cleaned:
+                cleaned.append(key)
+        return cleaned
+
+
+class DiscoverySourceResultSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DiscoverySourceResult
+        fields = (
+            "id",
+            "source",
+            "status",
+            "pages_fetched",
+            "retrieved_count",
+            "new_count",
+            "updated_count",
+            "duplicate_count",
+            "skipped_count",
+            "missing_description_count",
+            "error_code",
+            "error_message",
+            "started_at",
+            "completed_at",
+        )
+        read_only_fields = fields
+
+
+class DiscoveryRunSerializer(serializers.ModelSerializer):
+    source_results = DiscoverySourceResultSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = DiscoveryRun
+        fields = (
+            "id",
+            "trigger_type",
+            "status",
+            "sources_requested",
+            "total_retrieved",
+            "new_jobs_count",
+            "updated_jobs_count",
+            "duplicate_listings_count",
+            "skipped_count",
+            "missing_description_count",
+            "error_message",
+            "started_at",
+            "completed_at",
+            "created_at",
+            "source_results",
+        )
+        read_only_fields = fields
+
+
+class JobSourceListingSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = JobSourceListing
+        fields = (
+            "id",
+            "source",
+            "external_id",
+            "listing_url",
+            "canonical_listing_url",
+            "application_url",
+            "raw_metadata",
+            "published_at",
+            "source_updated_at",
+            "first_discovered_at",
+            "last_seen_at",
+        )
+        read_only_fields = fields
+
+
+class CanonicalJobListSerializer(serializers.ModelSerializer):
+    discovered_sources = serializers.SerializerMethodField()
+    analysis_id = serializers.UUIDField(read_only=True)
+    analysis_status = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CanonicalJob
+        fields = (
+            "id",
+            "title",
+            "company_name",
+            "description_status",
+            "employment_type",
+            "seniority",
+            "experience_text",
+            "salary_text",
+            "salary_min",
+            "salary_max",
+            "salary_currency",
+            "work_arrangement",
+            "location",
+            "industry",
+            "primary_source",
+            "discovered_sources",
+            "canonical_url",
+            "application_url",
+            "destination_type",
+            "destination_source",
+            "destination_connector",
+            "published_at",
+            "first_discovered_at",
+            "last_seen_at",
+            "analysis_id",
+            "analysis_status",
+        )
+        read_only_fields = fields
+
+    def get_discovered_sources(self, obj: CanonicalJob) -> list[str]:
+        return list(dict.fromkeys(listing.source for listing in obj.source_listings.all()))
+
+    def get_analysis_status(self, obj: CanonicalJob) -> str | None:
+        return obj.analysis.status if obj.analysis else None
+
+
+class CanonicalJobDetailSerializer(CanonicalJobListSerializer):
+    source_listings = JobSourceListingSerializer(many=True, read_only=True)
+    analysis_detail = JobDescriptionDetailSerializer(source="analysis", read_only=True)
+
+    class Meta(CanonicalJobListSerializer.Meta):
+        fields = CanonicalJobListSerializer.Meta.fields + (
+            "description",
+            "min_experience_years",
+            "max_experience_years",
+            "programming_languages",
+            "frameworks",
+            "databases",
+            "tools",
+            "required_skills",
+            "preferred_skills",
+            "education_requirements",
+            "certifications",
+            "source_updated_at",
+            "application_deadline",
+            "redirect_chain",
+            "destination_verified_at",
+            "source_listings",
+            "analysis_detail",
         )
         read_only_fields = fields

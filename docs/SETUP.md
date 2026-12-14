@@ -72,6 +72,7 @@ Endpoints and pages available:
 - `http://127.0.0.1:8000/login/`, `/register/`, `/verify-email/`, `/reset-password/` (Auth)
 - `http://127.0.0.1:8000/profile/` (Candidate Profile)
 - `http://127.0.0.1:8000/resumes/` (Resume Library & Resume Intelligence)
+- `http://127.0.0.1:8000/jobs/discover/` (Job Discovery & Connectors — see [DISCOVERY_AND_CONNECTORS.md](DISCOVERY_AND_CONNECTORS.md))
 - `http://127.0.0.1:8000/jobs/analyze/` (Job Description Analysis)
 - `http://127.0.0.1:8000/preferences/` (Job Preferences)
 - `http://127.0.0.1:8000/portals/` (Portal Connections)
@@ -93,6 +94,12 @@ Start a Celery worker from the repository root (with `.venv` activated):
 
 ```bash
 celery --workdir backend -A config worker -l info
+```
+
+For scheduled job discovery (`CELERY_BEAT_SCHEDULE`), also run Celery Beat in a second terminal:
+
+```bash
+celery --workdir backend -A config beat -l info
 ```
 
 To stop the isolated Redis instance later:

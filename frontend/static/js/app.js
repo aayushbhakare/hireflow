@@ -24,12 +24,14 @@
 
   function extractErrorMessage(payload) {
     if (!payload) return "Request failed.";
+    if (typeof payload === "string") return payload;
     if (typeof payload.detail === "string") return payload.detail;
     const parts = [];
     for (const [key, val] of Object.entries(payload)) {
       const prefix = key === "non_field_errors" ? "" : `${key}: `;
       if (Array.isArray(val)) parts.push(`${prefix}${val.join(", ")}`);
       else if (typeof val === "string") parts.push(`${prefix}${val}`);
+      else if (val && typeof val === "object") parts.push(`${prefix}${extractErrorMessage(val)}`);
     }
     return parts.join(" | ") || "Validation error.";
   }

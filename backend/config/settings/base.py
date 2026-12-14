@@ -156,6 +156,12 @@ CELERY_TIMEZONE = TIME_ZONE
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
+CELERY_BEAT_SCHEDULE = {
+    "dispatch-due-job-discovery": {
+        "task": "apps.jobs.tasks.dispatch_due_discovery_schedules_task",
+        "schedule": 900.0,
+    },
+}
 
 LOG_LEVEL = (os.environ.get("DJANGO_LOG_LEVEL") or "INFO").strip().upper()
 LOG_FORMAT = (os.environ.get("DJANGO_LOG_FORMAT") or "text").strip().lower()

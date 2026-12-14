@@ -7,12 +7,13 @@
   const banner = document.getElementById("status-banner");
 
   async function loadSummary() {
-    const [profileRes, resumesRes, prefsRes, portalsRes, jdRes] = await Promise.allSettled([
+    const [profileRes, resumesRes, prefsRes, portalsRes, jdRes, discoverRes] = await Promise.allSettled([
       apiFetch("/api/profile/"),
       apiFetch("/api/resumes/"),
       apiFetch("/api/preferences/"),
       apiFetch("/api/portals/"),
       apiFetch("/api/jobs/analyses/"),
+      apiFetch("/api/jobs/discovery/connectors/"),
     ]);
 
     const profileStatus = document.getElementById("ov-profile-status");
@@ -74,6 +75,18 @@
       jdMeta.textContent = `${done} completed structured job breakdown${done === 1 ? "" : "s"}.`;
     } else {
       jdStatus.textContent = "Unavailable";
+    }
+
+    const discoverStatus = document.getElementById("ov-discover-status");
+    const discoverMeta = document.getElementById("ov-discover-meta");
+    if (discoverRes.status === "fulfilled") {
+      const data = discoverRes.value;
+      const supported = (data.connectors || []).filter((c) => c.automated_discovery).length;
+      const totalJobs = data.total_discovered_jobs || 0;
+      discoverStatus.textContent = `${totalJobs} job${totalJobs === 1 ? "" : "s"}`;
+      discoverMeta.textContent = `${supported} automated connector${supported === 1 ? "" : "s"} in registry.`;
+    } else {
+      discoverStatus.textContent = "Unavailable";
     }
   }
 

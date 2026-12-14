@@ -37,6 +37,7 @@ urlpatterns = [
     path("preferences/", TemplateView.as_view(template_name="preferences.html"), name="preferences-page"),
     path("portals/", TemplateView.as_view(template_name="portals.html"), name="portals-page"),
     path("ai/", TemplateView.as_view(template_name="ai.html"), name="ai-page"),
+    path("jobs/discover/", TemplateView.as_view(template_name="jobs_discover.html"), name="job-discover-page"),
     path("jobs/analyze/", TemplateView.as_view(template_name="job_analysis.html"), name="job-analysis-page"),
     path("api/health/", health, name="health"),
     path("api/auth/", include("apps.accounts.urls")),

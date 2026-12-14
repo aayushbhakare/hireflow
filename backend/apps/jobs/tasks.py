@@ -4,12 +4,20 @@ import logging
 from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
 from django.db import OperationalError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.ai.types import AIServiceError, safe_ai_error_message
 
 from .analyzer import JobDescriptionInputError, STALE_JOB_TASK_SECONDS, run_job_description_analysis
-from .models import JobDescriptionAnalysis
+from .connectors.base import ConnectorError
+from .discovery import (
+    create_discovery_run,
+    finalize_run_if_complete,
+    run_source_discovery,
+    sync_canonical_job_from_analysis,
+)
+from .models import DiscoveryRun, DiscoverySchedule, DiscoverySourceResult, JobDescriptionAnalysis
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +109,9 @@ def analyze_job_description_task(self, analysis_id: str, force: bool = False) ->
 
     try:
         JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(**update_fields)
+        updated_analysis = JobDescriptionAnalysis.objects.filter(pk=analysis_id).first()
+        if updated_analysis is not None:
+            sync_canonical_job_from_analysis(updated_analysis)
     except Exception:
         logger.exception("Failed saving job analysis result analysis_id=%s", analysis_id)
         _mark_job_analysis_failed(analysis_id, "Failed to save job description analysis result.")
@@ -120,3 +131,92 @@ def enqueue_job_analysis(analysis_id: str, *, force: bool = False) -> None:
             )
 
     transaction.on_commit(_dispatch)
+
+
+def _mark_source_failed(source_result_id: str, code: str, message: str) -> None:
+    now = timezone.now()
+    sr = DiscoverySourceResult.objects.filter(pk=source_result_id).first()
+    if sr is None:
+        return
+    DiscoverySourceResult.objects.filter(pk=source_result_id).update(
+        status=DiscoverySourceResult.STATUS_FAILED,
+        error_code=code[:64],
+        error_message=message[:255],
+        completed_at=now,
+        updated_at=now,
+    )
+    finalize_run_if_complete(str(sr.run_id))
+
+
+@shared_task(
+    bind=True,
+    max_retries=2,
+    default_retry_delay=15,
+    acks_late=True,
+    soft_time_limit=45,
+    time_limit=60,
+)
+def run_source_discovery_task(self, source_result_id: str) -> str:
+    try:
+        return run_source_discovery(source_result_id, enqueue_analysis_fn=enqueue_job_analysis)
+    except ConnectorError as exc:
+        if exc.retryable and self.request.retries < self.max_retries:
+            DiscoverySourceResult.objects.filter(pk=source_result_id).update(
+                status=DiscoverySourceResult.STATUS_PENDING,
+                error_code=exc.code[:64],
+                error_message=str(exc)[:255],
+                updated_at=timezone.now(),
+            )
+            raise self.retry(exc=exc)
+        _mark_source_failed(source_result_id, exc.code, str(exc))
+        return "failed"
+    except SoftTimeLimitExceeded:
+        logger.warning("Job discovery timed out for source_result_id=%s", source_result_id)
+        _mark_source_failed(source_result_id, "timeout", "Source discovery timed out.")
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error during job discovery source_result_id=%s", source_result_id)
+        _mark_source_failed(source_result_id, "unexpected_error", "Unexpected error while discovering jobs from source.")
+        return "failed"
+
+
+def enqueue_discovery_run(run: DiscoveryRun) -> None:
+    source_ids = [str(sr_id) for sr_id in DiscoverySourceResult.objects.filter(run=run).values_list("id", flat=True)]
+
+    def _dispatch():
+        for sr_id in source_ids:
+            try:
+                run_source_discovery_task.delay(sr_id)
+            except Exception:
+                logger.exception("Failed dispatching source discovery source_result_id=%s", sr_id)
+                _mark_source_failed(
+                    sr_id,
+                    "queue_unavailable",
+                    "Background processing queue is unavailable. Retry when worker/broker is ready.",
+                )
+
+    transaction.on_commit(_dispatch)
+
+
+@shared_task(acks_late=True, soft_time_limit=30, time_limit=45)
+def dispatch_due_discovery_schedules_task() -> int:
+    now = timezone.now()
+    due_schedules = (
+        DiscoverySchedule.objects.select_related("user")
+        .filter(is_enabled=True, user__is_active=True)
+        .filter(Q(next_run_at__isnull=True) | Q(next_run_at__lte=now))
+    )
+    dispatched = 0
+    for schedule in due_schedules:
+        try:
+            run, created = create_discovery_run(
+                schedule.user,
+                sources=None,
+                trigger_type=DiscoveryRun.TRIGGER_SCHEDULED,
+            )
+            if created:
+                enqueue_discovery_run(run)
+                dispatched += 1
+        except Exception:
+            logger.exception("Scheduled discovery dispatch failed for user_id=%s", schedule.user_id)
+    return dispatched
