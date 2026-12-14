@@ -11,7 +11,8 @@ from apps.resumes.models import Resume
 
 from .catalog import PORTAL_CATALOG
 from .crypto import decrypt_session_payload
-from .models import PortalConnection
+from .models import PortalConnection, PortalResumeState
+from .resume_state import compare_portal_resume_with_recommendation
 from .services import check_portal_connection
 
 User = get_user_model()
@@ -209,3 +210,132 @@ class PortalConnectionsTests(APITestCase):
             self.assertEqual(corrupt_res.status_code, status.HTTP_200_OK)
             self.assertEqual(corrupt_res.json()["status"], PortalConnection.STATUS_ERROR)
             self.assertFalse(corrupt_res.json()["has_session"])
+
+
+class PortalResumeStateTests(APITestCase):
+    def setUp(self):
+        self.user_a = User.objects.create_user(
+            email="portal.res.a@example.com",
+            password="StrongPassword!1",
+            is_email_verified=True,
+        )
+        self.user_b = User.objects.create_user(
+            email="portal.res.b@example.com",
+            password="StrongPassword!2",
+            is_email_verified=True,
+        )
+        self.naukri_a = PortalConnection.objects.create(
+            user=self.user_a,
+            portal="naukri",
+            status=PortalConnection.STATUS_CONNECTED,
+        )
+        self.company_a = PortalConnection.objects.create(
+            user=self.user_a,
+            portal="company_portal",
+            status=PortalConnection.STATUS_CONNECTED,
+        )
+        self.resume_backend = Resume.objects.create(
+            user=self.user_a,
+            title="Backend Python Resume",
+            original_filename="backend_python.pdf",
+            file_format=Resume.FORMAT_PDF,
+            file_size=1024,
+            storage_backend=Resume.STORAGE_LOCAL,
+            storage_key="users/a/backend.pdf",
+            processing_status=Resume.STATUS_COMPLETED,
+        )
+        self.resume_frontend = Resume.objects.create(
+            user=self.user_a,
+            title="Frontend React Resume",
+            original_filename="frontend_react.pdf",
+            file_format=Resume.FORMAT_PDF,
+            file_size=1024,
+            storage_backend=Resume.STORAGE_LOCAL,
+            storage_key="users/a/frontend.pdf",
+            processing_status=Resume.STATUS_COMPLETED,
+        )
+        self.resume_b = Resume.objects.create(
+            user=self.user_b,
+            title="Other User Resume",
+            original_filename="other.pdf",
+            file_format=Resume.FORMAT_PDF,
+            file_size=1024,
+            storage_backend=Resume.STORAGE_LOCAL,
+            storage_key="users/b/other.pdf",
+            processing_status=Resume.STATUS_COMPLETED,
+        )
+
+    def test_auth_ownership_honest_unknown_and_confirm_flow(self):
+        state_url = reverse("portal-resume-state", args=[self.naukri_a.id])
+        confirm_url = reverse("portal-resume-state-confirm", args=[self.naukri_a.id])
+
+        self.assertEqual(self.client.get(state_url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.post(confirm_url, {}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+
+        # User B cannot access User A's portal resume state
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(self.client.get(state_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.post(confirm_url, {"status": "unknown"}, format="json").status_code, status.HTTP_404_NOT_FOUND)
+
+        # User A gets honest unknown for naukri (never claims known automatically)
+        self.client.force_authenticate(user=self.user_a)
+        res = self.client.get(state_url, {"recommended_resume_id": str(self.resume_backend.id)})
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        data = res.json()
+        self.assertEqual(data["status"], PortalResumeState.STATUS_UNKNOWN)
+        self.assertEqual(data["source_method"], PortalResumeState.SOURCE_NOT_SUPPORTED)
+        self.assertFalse(data["user_confirmed"])
+        self.assertTrue(data["comparison"]["requires_user_action"])
+        self.assertEqual(data["comparison"]["comparison_result"], "unknown")
+
+        # Company portal reports not_applicable for per-application upload ATS
+        comp_res = self.client.get(reverse("portal-resume-state", args=[self.company_a.id]))
+        self.assertEqual(comp_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(comp_res.json()["status"], PortalResumeState.STATUS_NOT_APPLICABLE)
+
+        # Reject linking another user's resume or passing forbidden secret keys
+        bad_owner = self.client.post(
+            confirm_url,
+            {"status": "known", "matched_library_resume_id": str(self.resume_b.id)},
+            format="json",
+        )
+        self.assertEqual(bad_owner.status_code, status.HTTP_400_BAD_REQUEST)
+        bad_secret = self.client.post(
+            confirm_url,
+            {"status": "known", "detected_resume_name": "CV", "password": "secret"},
+            format="json",
+        )
+        self.assertEqual(bad_secret.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Confirm wrong resume -> mismatch
+        mismatch_confirm = self.client.post(
+            confirm_url,
+            {
+                "status": "known",
+                "matched_library_resume_id": str(self.resume_frontend.id),
+                "detected_resume_name": "Frontend React Resume",
+            },
+            format="json",
+        )
+        self.assertEqual(mismatch_confirm.status_code, status.HTTP_200_OK)
+        comp_mismatch = compare_portal_resume_with_recommendation(self.naukri_a, self.resume_backend)
+        self.assertEqual(comp_mismatch["comparison_result"], "mismatch")
+        self.assertEqual(comp_mismatch["portal_resume_state"], PortalResumeState.STATUS_REQUIRES_USER_ACTION)
+        self.assertTrue(comp_mismatch["requires_user_action"])
+
+        # Confirm matching resume -> match
+        match_confirm = self.client.post(
+            confirm_url,
+            {"status": "known", "matched_library_resume_id": str(self.resume_backend.id)},
+            format="json",
+        )
+        self.assertEqual(match_confirm.status_code, status.HTTP_200_OK)
+        comp_match = compare_portal_resume_with_recommendation(self.naukri_a, self.resume_backend)
+        self.assertEqual(comp_match["comparison_result"], "match")
+        self.assertFalse(comp_match["requires_user_action"])
+
+        # Clear confirmation -> returns cleanly to unknown
+        cleared = self.client.post(confirm_url, {"clear_confirmation": True}, format="json")
+        self.assertEqual(cleared.status_code, status.HTTP_200_OK)
+        self.assertEqual(cleared.json()["status"], PortalResumeState.STATUS_UNKNOWN)
+        self.assertFalse(cleared.json()["user_confirmed"])

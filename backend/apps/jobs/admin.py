@@ -1,6 +1,9 @@
 from django.contrib import admin
 
 from .models import (
+    ApplicationAnswer,
+    ApplicationFieldMapping,
+    ApplicationPreparation,
     CanonicalJob,
     DiscoveryRun,
     DiscoverySchedule,
@@ -8,6 +11,8 @@ from .models import (
     JobDescriptionAnalysis,
     JobEvaluation,
     JobSourceListing,
+    ResumeRecommendation,
+    TailoredResume,
 )
 
 
@@ -77,3 +82,41 @@ class JobEvaluationAdmin(admin.ModelAdmin):
         "created_at",
         "updated_at",
     )
+
+
+@admin.register(ResumeRecommendation)
+class ResumeRecommendationAdmin(admin.ModelAdmin):
+    list_display = ("canonical_job", "user", "status", "outcome", "recommended_resume", "fit_score", "has_unverified_warnings")
+    list_filter = ("status", "outcome", "has_unverified_warnings")
+    search_fields = ("canonical_job__title", "user__email")
+    readonly_fields = ("input_signature", "evaluated_at", "created_at", "updated_at")
+
+
+@admin.register(TailoredResume)
+class TailoredResumeAdmin(admin.ModelAdmin):
+    list_display = ("canonical_job", "user", "version_number", "status", "is_approved", "source_resume", "created_at")
+    list_filter = ("status", "is_approved")
+    search_fields = ("canonical_job__title", "user__email", "proposed_title")
+    readonly_fields = ("content_hash", "approved_content_hash", "approved_at", "rejected_at", "created_at", "updated_at")
+
+
+@admin.register(ApplicationPreparation)
+class ApplicationPreparationAdmin(admin.ModelAdmin):
+    list_display = ("canonical_job", "user", "status", "selected_resume", "use_tailored_resume", "portal_resume_status", "prepared_at")
+    list_filter = ("status", "use_tailored_resume", "portal_resume_status")
+    search_fields = ("canonical_job__title", "user__email")
+    readonly_fields = ("input_signature", "prepared_at", "created_at", "updated_at")
+
+
+@admin.register(ApplicationFieldMapping)
+class ApplicationFieldMappingAdmin(admin.ModelAdmin):
+    list_display = ("preparation", "field_key", "source_type", "verification_status", "is_required", "is_approved")
+    list_filter = ("verification_status", "source_type", "is_sensitive", "is_approved")
+    search_fields = ("field_key", "field_label")
+
+
+@admin.register(ApplicationAnswer)
+class ApplicationAnswerAdmin(admin.ModelAdmin):
+    list_display = ("preparation", "question_key", "question_category", "status", "is_sensitive", "is_approved")
+    list_filter = ("status", "question_category", "is_sensitive", "is_approved")
+    search_fields = ("question_key", "question_text")

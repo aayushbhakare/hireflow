@@ -83,3 +83,65 @@ class PortalConnection(models.Model):
 
     def __str__(self) -> str:
         return f"{self.portal} ({self.status}) - {self.user.email}"
+
+
+class PortalResumeState(models.Model):
+    STATUS_KNOWN = "known"
+    STATUS_UNKNOWN = "unknown"
+    STATUS_NOT_APPLICABLE = "not_applicable"
+    STATUS_REQUIRES_USER_ACTION = "requires_user_action"
+
+    STATUS_CHOICES = [
+        (STATUS_KNOWN, "Known"),
+        (STATUS_UNKNOWN, "Unknown"),
+        (STATUS_NOT_APPLICABLE, "Not applicable"),
+        (STATUS_REQUIRES_USER_ACTION, "Requires user action"),
+    ]
+
+    SOURCE_NOT_SUPPORTED = "not_supported"
+    SOURCE_USER_CONFIRMED = "user_confirmed"
+    SOURCE_CONNECTOR_METADATA = "connector_metadata"
+
+    SOURCE_CHOICES = [
+        (SOURCE_NOT_SUPPORTED, "Connector inspection unsupported"),
+        (SOURCE_USER_CONFIRMED, "User confirmed"),
+        (SOURCE_CONNECTOR_METADATA, "Verified connector metadata"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    connection = models.OneToOneField(
+        PortalConnection,
+        on_delete=models.CASCADE,
+        related_name="resume_state",
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=STATUS_CHOICES,
+        default=STATUS_UNKNOWN,
+    )
+    source_method = models.CharField(
+        max_length=32,
+        choices=SOURCE_CHOICES,
+        default=SOURCE_NOT_SUPPORTED,
+    )
+    detected_resume_name = models.CharField(max_length=255, blank=True)
+    detected_resume_version = models.CharField(max_length=120, blank=True)
+    matched_library_resume = models.ForeignKey(
+        "resumes.Resume",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="portal_resume_matches",
+    )
+    user_confirmed = models.BooleanField(default=False)
+    user_confirmed_at = models.DateTimeField(null=True, blank=True)
+    comparison_notes = models.TextField(blank=True)
+    last_inspected_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["connection_id"]
+
+    def __str__(self) -> str:
+        return f"Resume state for {self.connection.portal} ({self.status})"

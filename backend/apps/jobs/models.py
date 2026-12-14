@@ -478,3 +478,414 @@ class JobEvaluation(models.Model):
 
     def __str__(self) -> str:
         return f"Evaluation {self.canonical_job_id} ({self.eligibility_status}, {self.priority_category})"
+
+
+class ResumeRecommendation(models.Model):
+    STATUS_PENDING = "pending"
+    STATUS_PROCESSING = "processing"
+    STATUS_COMPLETED = "completed"
+    STATUS_FAILED = "failed"
+    STATUS_STALE = "stale"
+
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_PROCESSING, "Processing"),
+        (STATUS_COMPLETED, "Completed"),
+        (STATUS_FAILED, "Failed"),
+        (STATUS_STALE, "Stale"),
+    ]
+
+    OUTCOME_RECOMMENDED = "recommended"
+    OUTCOME_NO_SUITABLE = "no_suitable_resume"
+
+    OUTCOME_CHOICES = [
+        (OUTCOME_RECOMMENDED, "Recommended resume selected"),
+        (OUTCOME_NO_SUITABLE, "No suitable resume available"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="resume_recommendations",
+    )
+    canonical_job = models.ForeignKey(
+        CanonicalJob,
+        on_delete=models.CASCADE,
+        related_name="resume_recommendations",
+    )
+    recommended_resume = models.ForeignKey(
+        "resumes.Resume",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="job_recommendations",
+    )
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    outcome = models.CharField(max_length=32, choices=OUTCOME_CHOICES, default=OUTCOME_NO_SUITABLE)
+    fit_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    recommendation_explanation = models.TextField(blank=True)
+    factor_scores = models.JSONField(default=dict, blank=True)
+    strengths = models.JSONField(default=list, blank=True)
+    gaps = models.JSONField(default=list, blank=True)
+    alternatives = models.JSONField(default=list, blank=True)
+    has_unverified_warnings = models.BooleanField(default=False)
+    unverified_warnings = models.JSONField(default=list, blank=True)
+    error_message = models.CharField(max_length=255, blank=True)
+
+    profile_hash = models.CharField(max_length=64, blank=True)
+    resumes_hash = models.CharField(max_length=64, blank=True)
+    job_content_hash = models.CharField(max_length=64, blank=True)
+    evaluation_hash = models.CharField(max_length=64, blank=True)
+    config_hash = models.CharField(max_length=64, blank=True)
+    input_signature = models.CharField(max_length=64, blank=True, db_index=True)
+
+    evaluated_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["user", "canonical_job"], name="uniq_resume_rec_user_job"),
+        ]
+        indexes = [
+            models.Index(fields=["user", "status"], name="rrec_user_status_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"ResumeRecommendation {self.canonical_job_id} ({self.outcome})"
+
+
+class TailoredResume(models.Model):
+    STATUS_PENDING = "pending"
+    STATUS_PROCESSING = "processing"
+    STATUS_PROPOSED = "proposed"
+    STATUS_APPROVED = "approved"
+    STATUS_REJECTED = "rejected"
+    STATUS_FAILED = "failed"
+    STATUS_STALE = "stale"
+
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_PROCESSING, "Processing"),
+        (STATUS_PROPOSED, "Proposed"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_REJECTED, "Rejected"),
+        (STATUS_FAILED, "Failed"),
+        (STATUS_STALE, "Stale"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="tailored_resumes",
+    )
+    canonical_job = models.ForeignKey(
+        CanonicalJob,
+        on_delete=models.CASCADE,
+        related_name="tailored_resumes",
+    )
+    source_resume = models.ForeignKey(
+        "resumes.Resume",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="tailored_versions",
+    )
+    version_number = models.PositiveIntegerField(default=1)
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    is_approved = models.BooleanField(default=False)
+    content_hash = models.CharField(max_length=64, blank=True)
+    approved_content_hash = models.CharField(max_length=64, blank=True)
+
+    proposed_title = models.CharField(max_length=255, blank=True)
+    proposed_sections = models.JSONField(default=dict, blank=True)
+    proposed_plain_text = models.TextField(blank=True)
+    changes_summary = models.JSONField(default=list, blank=True)
+    clarifications_needed = models.JSONField(default=list, blank=True)
+    rejected_reason = models.CharField(max_length=255, blank=True)
+
+    ai_used = models.BooleanField(default=False)
+    prompt_version = models.CharField(max_length=32, blank=True)
+    ai_provider = models.CharField(max_length=32, blank=True)
+    ai_model = models.CharField(max_length=80, blank=True)
+    cache_hit = models.BooleanField(default=False)
+    evidence_warnings = models.JSONField(default=list, blank=True)
+    error_message = models.CharField(max_length=255, blank=True)
+
+    storage_backend = models.CharField(max_length=24, blank=True)
+    storage_key = models.CharField(max_length=255, blank=True)
+    input_signature = models.CharField(max_length=64, blank=True, db_index=True)
+
+    approved_at = models.DateTimeField(null=True, blank=True)
+    rejected_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-version_number", "-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "canonical_job", "version_number"],
+                name="uniq_tailored_resume_version",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["user", "canonical_job", "status"], name="tres_user_job_status_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"TailoredResume v{self.version_number} for {self.canonical_job_id} ({self.status})"
+
+
+class ApplicationPreparation(models.Model):
+    STATUS_NOT_STARTED = "not_started"
+    STATUS_PROCESSING = "processing"
+    STATUS_NEEDS_USER_INPUT = "needs_user_input"
+    STATUS_NEEDS_APPROVAL = "needs_approval"
+    STATUS_READY = "ready"
+    STATUS_BLOCKED = "blocked"
+    STATUS_FAILED = "failed"
+    STATUS_STALE = "stale"
+
+    STATUS_CHOICES = [
+        (STATUS_NOT_STARTED, "Not started"),
+        (STATUS_PROCESSING, "Processing"),
+        (STATUS_NEEDS_USER_INPUT, "Needs user input"),
+        (STATUS_NEEDS_APPROVAL, "Needs approval"),
+        (STATUS_READY, "Ready"),
+        (STATUS_BLOCKED, "Blocked"),
+        (STATUS_FAILED, "Failed"),
+        (STATUS_STALE, "Stale"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="application_preparations",
+    )
+    canonical_job = models.ForeignKey(
+        CanonicalJob,
+        on_delete=models.CASCADE,
+        related_name="application_preparations",
+    )
+    evaluation = models.ForeignKey(
+        JobEvaluation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="preparations",
+    )
+    resume_recommendation = models.ForeignKey(
+        ResumeRecommendation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="preparations",
+    )
+    selected_resume = models.ForeignKey(
+        "resumes.Resume",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="selected_for_preparations",
+    )
+    tailored_resume = models.ForeignKey(
+        TailoredResume,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="preparations",
+    )
+    use_tailored_resume = models.BooleanField(default=False)
+    portal_connection = models.ForeignKey(
+        "portals.PortalConnection",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="application_preparations",
+    )
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=STATUS_NOT_STARTED)
+    portal_resume_status = models.CharField(max_length=32, blank=True)
+    portal_comparison = models.JSONField(default=dict, blank=True)
+
+    missing_items = models.JSONField(default=list, blank=True)
+    conflicts = models.JSONField(default=list, blank=True)
+    required_approvals = models.JSONField(default=list, blank=True)
+    blockers = models.JSONField(default=list, blank=True)
+    readiness_checklist = models.JSONField(default=list, blank=True)
+    error_message = models.CharField(max_length=255, blank=True)
+
+    profile_hash = models.CharField(max_length=64, blank=True)
+    preferences_hash = models.CharField(max_length=64, blank=True)
+    resumes_hash = models.CharField(max_length=64, blank=True)
+    job_content_hash = models.CharField(max_length=64, blank=True)
+    evaluation_hash = models.CharField(max_length=64, blank=True)
+    portal_state_hash = models.CharField(max_length=64, blank=True)
+    input_signature = models.CharField(max_length=64, blank=True, db_index=True)
+
+    prepared_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["user", "canonical_job"], name="uniq_app_prep_user_job"),
+        ]
+        indexes = [
+            models.Index(fields=["user", "status"], name="aprep_user_status_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"ApplicationPreparation {self.canonical_job_id} ({self.status})"
+
+
+class ApplicationFieldMapping(models.Model):
+    SOURCE_CANDIDATE_PROFILE = "candidate_profile"
+    SOURCE_EXTRACTION_CONFIRMED = "resume_extraction_confirmed"
+    SOURCE_JOB_PREFERENCE = "job_preference"
+    SOURCE_USER_OVERRIDE = "user_override"
+    SOURCE_MISSING = "missing"
+    SOURCE_CONFLICT = "conflict"
+
+    SOURCE_CHOICES = [
+        (SOURCE_CANDIDATE_PROFILE, "Verified Candidate Profile"),
+        (SOURCE_EXTRACTION_CONFIRMED, "Confirmed Resume Extraction"),
+        (SOURCE_JOB_PREFERENCE, "Job Preference"),
+        (SOURCE_USER_OVERRIDE, "User Entry / Override"),
+        (SOURCE_MISSING, "Missing"),
+        (SOURCE_CONFLICT, "Conflicting Data"),
+    ]
+
+    VERIFICATION_VERIFIED = "verified"
+    VERIFICATION_USER_CONFIRMED = "user_confirmed"
+    VERIFICATION_UNVERIFIED = "unverified"
+    VERIFICATION_MISSING = "missing"
+    VERIFICATION_CONFLICTING = "conflicting"
+    VERIFICATION_REQUIRES_APPROVAL = "requires_approval"
+
+    VERIFICATION_CHOICES = [
+        (VERIFICATION_VERIFIED, "Verified"),
+        (VERIFICATION_USER_CONFIRMED, "User Confirmed"),
+        (VERIFICATION_UNVERIFIED, "Unverified"),
+        (VERIFICATION_MISSING, "Missing"),
+        (VERIFICATION_CONFLICTING, "Conflicting"),
+        (VERIFICATION_REQUIRES_APPROVAL, "Requires User Approval"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    preparation = models.ForeignKey(
+        ApplicationPreparation,
+        on_delete=models.CASCADE,
+        related_name="field_mappings",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="application_field_mappings",
+    )
+    field_key = models.CharField(max_length=64)
+    field_label = models.CharField(max_length=120)
+    category = models.CharField(max_length=40, default="general")
+    mapped_value = models.JSONField(default=dict, blank=True)
+    display_value = models.TextField(blank=True)
+    source_type = models.CharField(max_length=40, choices=SOURCE_CHOICES, default=SOURCE_MISSING)
+    source_reference = models.CharField(max_length=160, blank=True)
+    verification_status = models.CharField(
+        max_length=32,
+        choices=VERIFICATION_CHOICES,
+        default=VERIFICATION_MISSING,
+    )
+    is_required = models.BooleanField(default=True)
+    is_sensitive = models.BooleanField(default=False)
+    requires_user_approval = models.BooleanField(default=False)
+    is_approved = models.BooleanField(default=False)
+    conflict_details = models.JSONField(default=dict, blank=True)
+    notes = models.CharField(max_length=255, blank=True)
+    display_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["display_order", "field_key", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["preparation", "field_key"], name="uniq_prep_field_key"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.field_key} ({self.verification_status})"
+
+
+class ApplicationAnswer(models.Model):
+    STATUS_DRAFTED = "drafted"
+    STATUS_NEEDS_CLARIFICATION = "needs_clarification"
+    STATUS_REQUIRES_APPROVAL = "requires_approval"
+    STATUS_APPROVED = "approved"
+    STATUS_STALE = "stale"
+    STATUS_FAILED = "failed"
+
+    STATUS_CHOICES = [
+        (STATUS_DRAFTED, "Drafted"),
+        (STATUS_NEEDS_CLARIFICATION, "Needs clarification"),
+        (STATUS_REQUIRES_APPROVAL, "Requires approval"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_STALE, "Stale"),
+        (STATUS_FAILED, "Failed"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    preparation = models.ForeignKey(
+        ApplicationPreparation,
+        on_delete=models.CASCADE,
+        related_name="answers",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="application_answers",
+    )
+    canonical_job = models.ForeignKey(
+        CanonicalJob,
+        on_delete=models.CASCADE,
+        related_name="application_answers",
+    )
+    question_key = models.CharField(max_length=80)
+    question_text = models.TextField()
+    question_category = models.CharField(max_length=40, default="general")
+    draft_answer = models.TextField(blank=True)
+    edited_answer = models.TextField(blank=True)
+    supporting_evidence = models.JSONField(default=list, blank=True)
+    source_fields = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=32, choices=STATUS_CHOICES, default=STATUS_DRAFTED)
+    is_sensitive = models.BooleanField(default=False)
+    requires_user_approval = models.BooleanField(default=False)
+    is_approved = models.BooleanField(default=False)
+    approved_text_hash = models.CharField(max_length=64, blank=True)
+    clarification_prompt = models.TextField(blank=True)
+
+    ai_used = models.BooleanField(default=False)
+    prompt_version = models.CharField(max_length=32, blank=True)
+    ai_provider = models.CharField(max_length=32, blank=True)
+    ai_model = models.CharField(max_length=80, blank=True)
+    evidence_warnings = models.JSONField(default=list, blank=True)
+    display_order = models.PositiveIntegerField(default=0)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["display_order", "created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["preparation", "question_key"], name="uniq_prep_question_key"),
+        ]
+
+    @property
+    def effective_answer(self) -> str:
+        return (self.edited_answer or self.draft_answer or "").strip()
+
+    def __str__(self) -> str:
+        return f"Answer {self.question_key} ({self.status})"
