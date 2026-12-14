@@ -362,3 +362,119 @@ class DiscoverySourceResult(models.Model):
 
     def __str__(self) -> str:
         return f"{self.source} ({self.status})"
+
+
+class JobEvaluation(models.Model):
+    STATUS_PENDING = "pending"
+    STATUS_PROCESSING = "processing"
+    STATUS_COMPLETED = "completed"
+    STATUS_FAILED = "failed"
+    STATUS_STALE = "stale"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_PROCESSING, "Processing"),
+        (STATUS_COMPLETED, "Completed"),
+        (STATUS_FAILED, "Failed"),
+        (STATUS_STALE, "Stale"),
+    ]
+
+    ELIGIBILITY_ELIGIBLE = "eligible"
+    ELIGIBILITY_INELIGIBLE = "ineligible"
+    ELIGIBILITY_UNKNOWN = "unknown"
+    ELIGIBILITY_CHOICES = [
+        (ELIGIBILITY_ELIGIBLE, "Eligible"),
+        (ELIGIBILITY_INELIGIBLE, "Ineligible"),
+        (ELIGIBILITY_UNKNOWN, "Unknown"),
+    ]
+
+    PRIORITY_HIGH = "high"
+    PRIORITY_MEDIUM = "medium"
+    PRIORITY_LOW = "low"
+    PRIORITY_NOT_ACTIONABLE = "not_actionable"
+    PRIORITY_CHOICES = [
+        (PRIORITY_HIGH, "High"),
+        (PRIORITY_MEDIUM, "Medium"),
+        (PRIORITY_LOW, "Low"),
+        (PRIORITY_NOT_ACTIONABLE, "Not Actionable"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="job_evaluations",
+    )
+    canonical_job = models.ForeignKey(
+        CanonicalJob,
+        on_delete=models.CASCADE,
+        related_name="evaluations",
+    )
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    error_message = models.CharField(max_length=255, blank=True)
+
+    # Input & configuration version fingerprints for idempotent reuse & invalidation (location intentionally excluded).
+    profile_hash = models.CharField(max_length=64, blank=True, db_index=True)
+    preferences_hash = models.CharField(max_length=64, blank=True, db_index=True)
+    job_content_hash = models.CharField(max_length=64, blank=True, db_index=True)
+    resume_context_hash = models.CharField(max_length=64, blank=True)
+    evaluation_version = models.CharField(max_length=32, default="eval-v1")
+    scoring_config_version = models.CharField(max_length=32, default="score-v1")
+    scoring_config_hash = models.CharField(max_length=64, blank=True, db_index=True)
+    input_signature = models.CharField(max_length=64, blank=True, db_index=True)
+
+    eligibility_status = models.CharField(
+        max_length=16,
+        choices=ELIGIBILITY_CHOICES,
+        default=ELIGIBILITY_UNKNOWN,
+        db_index=True,
+    )
+    eligibility_checks = models.JSONField(default=list, blank=True)
+    eligibility_summary = models.TextField(blank=True)
+
+    suitability_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    earned_points = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    evaluated_weight = models.PositiveSmallIntegerField(default=0)
+    unknown_weight = models.PositiveSmallIntegerField(default=100)
+    completeness_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    is_provisional = models.BooleanField(default=True)
+    factor_assessments = models.JSONField(default=dict, blank=True)
+
+    strengths = models.JSONField(default=list, blank=True)
+    gaps = models.JSONField(default=list, blank=True)
+    missing_information = models.JSONField(default=list, blank=True)
+    clarification_needed = models.JSONField(default=list, blank=True)
+
+    priority_category = models.CharField(
+        max_length=24,
+        choices=PRIORITY_CHOICES,
+        default=PRIORITY_NOT_ACTIONABLE,
+        db_index=True,
+    )
+    priority_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    priority_reasoning = models.JSONField(default=dict, blank=True)
+
+    ai_used = models.BooleanField(default=False)
+    prompt_version = models.CharField(max_length=32, blank=True)
+    ai_provider = models.CharField(max_length=32, blank=True)
+    ai_model = models.CharField(max_length=80, blank=True)
+    cache_hit = models.BooleanField(default=False)
+    evidence_warnings = models.JSONField(default=list, blank=True)
+
+    evaluated_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["user", "canonical_job"], name="uniq_job_evaluation_user_job"),
+        ]
+        indexes = [
+            models.Index(fields=["user", "status"], name="jeval_user_status_idx"),
+            models.Index(fields=["user", "eligibility_status"], name="jeval_user_elig_idx"),
+            models.Index(fields=["user", "priority_category"], name="jeval_user_prio_idx"),
+            models.Index(fields=["user", "-suitability_score"], name="jeval_user_score_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"Evaluation {self.canonical_job_id} ({self.eligibility_status}, {self.priority_category})"

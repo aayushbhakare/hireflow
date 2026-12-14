@@ -6,6 +6,7 @@ from .models import (
     DiscoverySchedule,
     DiscoverySourceResult,
     JobDescriptionAnalysis,
+    JobEvaluation,
     JobSourceListing,
 )
 
@@ -49,3 +50,30 @@ class DiscoveryRunAdmin(admin.ModelAdmin):
 class DiscoverySourceResultAdmin(admin.ModelAdmin):
     list_display = ("run", "source", "status", "retrieved_count", "new_count", "duplicate_count")
     list_filter = ("source", "status")
+
+
+@admin.register(JobEvaluation)
+class JobEvaluationAdmin(admin.ModelAdmin):
+    list_display = (
+        "canonical_job",
+        "user",
+        "status",
+        "eligibility_status",
+        "suitability_score",
+        "priority_category",
+        "is_provisional",
+        "evaluated_at",
+    )
+    list_filter = ("status", "eligibility_status", "priority_category", "is_provisional")
+    search_fields = ("canonical_job__title", "canonical_job__company_name", "user__email")
+    readonly_fields = (
+        "profile_hash",
+        "preferences_hash",
+        "job_content_hash",
+        "resume_context_hash",
+        "scoring_config_hash",
+        "input_signature",
+        "evaluated_at",
+        "created_at",
+        "updated_at",
+    )
