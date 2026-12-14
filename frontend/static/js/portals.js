@@ -108,6 +108,14 @@
               el("span", { className: "meta-kv-label", textContent: "Detected / Confirmed Resume" }),
               el("span", { className: "meta-kv-value", textContent: rState.matched_library_resume_title || rState.detected_resume_name || "Unknown" }),
             ]),
+            el("div", { className: "meta-kv-item" }, [
+              el("span", { className: "meta-kv-label", textContent: "Source / Provenance" }),
+              el("span", {
+                className: "meta-kv-value",
+                textContent: (rState.provenance_label || rState.source_method || "Unverified") +
+                  (rState.user_confirmed_at ? ` · ${new Date(rState.user_confirmed_at).toLocaleString()}` : ""),
+              }),
+            ]),
           ]);
           body.appendChild(info);
           body.appendChild(el("p", { className: "muted", textContent: (rState.comparison && rState.comparison.explanation) || rState.comparison_notes || "" }));

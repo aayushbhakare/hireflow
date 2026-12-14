@@ -50,6 +50,8 @@ from .resume_tailoring import (
     approve_tailored_resume,
     create_or_reuse_tailored_resume,
     reject_tailored_resume,
+    render_tailored_docx_bytes,
+    render_tailored_pdf_bytes,
     render_tailored_plain_text,
     update_tailored_resume_proposal,
 )
@@ -268,13 +270,27 @@ class TailoredResumeDownloadView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        content_bytes: bytes | None = None
-        if tailored.storage_key:
-            try:
-                content_bytes = get_resume_storage(tailored.storage_backend or None).read(tailored.storage_key)
-            except ResumeStorageError:
-                content_bytes = None
-        if content_bytes is None:
+        export_fmt = (request.query_params.get("export") or "docx").strip().lower()
+        if export_fmt not in {"docx", "pdf", "txt"}:
+            return Response(
+                {"detail": "Supported export formats are 'docx', 'pdf', and 'txt'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if export_fmt == "docx":
+            content_bytes: bytes | None = None
+            if tailored.storage_key and tailored.storage_key.endswith(".docx"):
+                try:
+                    content_bytes = get_resume_storage(tailored.storage_backend or None).read(tailored.storage_key)
+                except ResumeStorageError:
+                    content_bytes = None
+            if content_bytes is None:
+                content_bytes = render_tailored_docx_bytes(tailored)
+            mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        elif export_fmt == "pdf":
+            content_bytes = render_tailored_pdf_bytes(tailored)
+            mime_type = "application/pdf"
+        else:
             text = tailored.proposed_plain_text or render_tailored_plain_text(
                 proposed_title=tailored.proposed_title,
                 proposed_sections=tailored.proposed_sections,
@@ -283,10 +299,11 @@ class TailoredResumeDownloadView(APIView):
                 company_name=tailored.canonical_job.company_name,
             )
             content_bytes = text.encode("utf-8")
+            mime_type = "text/plain; charset=utf-8"
 
         safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", tailored.canonical_job.title.lower()).strip("-") or "resume"
-        filename = f"tailored-{safe_slug[:40]}-v{tailored.version_number}.txt"
-        response = HttpResponse(content_bytes, content_type="text/plain; charset=utf-8")
+        filename = f"tailored-{safe_slug[:40]}-v{tailored.version_number}.{export_fmt}"
+        response = HttpResponse(content_bytes, content_type=mime_type)
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
         response["X-Content-Type-Options"] = "nosniff"
         response["Cache-Control"] = "private, no-store"

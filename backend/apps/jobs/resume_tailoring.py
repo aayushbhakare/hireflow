@@ -1,8 +1,14 @@
 from datetime import timedelta
+import html
+import io
 import json
 import logging
 import re
 from typing import Any
+
+from docx import Document
+from docx.shared import Pt
+import pymupdf
 
 from django.db import transaction
 from django.utils import timezone
@@ -11,6 +17,7 @@ from apps.ai.prompts import PromptTemplate, assert_safe_inputs, register_prompt
 from apps.ai.service import AIService
 from apps.ai.types import AIPermanentError, AIServiceError, AIValidationError
 from apps.ai.validation import _evidence_exists, _normalize_match_text
+from apps.candidates.models import CandidateProfile
 from apps.resumes.models import Resume
 from apps.resumes.storage import ResumeStorageError, SupabaseResumeStorage, get_resume_storage
 
@@ -251,9 +258,180 @@ def render_tailored_plain_text(
     return "\n".join(lines).strip() + "\n"
 
 
+def _candidate_header_details(user) -> dict[str, Any]:
+    profile = CandidateProfile.objects.filter(user=user, is_verified=True).first()
+    if profile is None:
+        return {
+            "full_name": "Candidate Resume",
+            "headline": "",
+            "contact_items": [],
+        }
+    contact_items = [
+        val.strip()
+        for val in (
+            profile.contact_email or (user.email if getattr(user, "is_email_verified", False) else ""),
+            profile.phone,
+            profile.linkedin_url,
+            profile.github_url,
+            getattr(profile, "portfolio_url", ""),
+        )
+        if val and val.strip()
+    ]
+    return {
+        "full_name": (profile.full_name or "Candidate Resume").strip(),
+        "headline": (profile.headline or "").strip(),
+        "contact_items": contact_items,
+    }
+
+
+def render_tailored_docx_bytes(tailored: TailoredResume) -> bytes:
+    """Render an approved tailored resume as an ATS-clean Word (.docx) document."""
+    header = _candidate_header_details(tailored.user)
+    sections = tailored.proposed_sections or {}
+    doc = Document()
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(10.5)
+
+    title_p = doc.add_heading(header["full_name"], level=0)
+    if header["headline"]:
+        hp = doc.add_paragraph(header["headline"])
+        hp.runs[0].italic = True
+    if header["contact_items"]:
+        doc.add_paragraph(" | ".join(header["contact_items"]))
+    if not header["headline"] and not header["contact_items"] and title_p is not None:
+        doc.add_paragraph(tailored.proposed_title or tailored.canonical_job.title)
+
+    summary = str(sections.get("summary") or "").strip()
+    if summary:
+        doc.add_heading("Summary", level=1)
+        doc.add_paragraph(summary)
+
+    skills = [str(s).strip() for s in (sections.get("skills_ordered") or []) if str(s).strip()]
+    if skills:
+        doc.add_heading("Skills", level=1)
+        doc.add_paragraph(", ".join(skills))
+
+    exps = sections.get("experience_highlights") or []
+    if exps:
+        doc.add_heading("Experience", level=1)
+        for item in exps:
+            period = f" ({item['period']})" if item.get("period") else ""
+            p = doc.add_paragraph()
+            run = p.add_run(f"{item.get('title', '')} — {item.get('organization', '')}{period}")
+            run.bold = True
+            for bullet in item.get("bullets") or []:
+                doc.add_paragraph(str(bullet), style="List Bullet")
+
+    projs = sections.get("project_highlights") or []
+    if projs:
+        doc.add_heading("Projects", level=1)
+        for item in projs:
+            techs = ", ".join(str(t) for t in (item.get("technologies") or []) if str(t).strip())
+            suffix = f" [{techs}]" if techs else ""
+            p = doc.add_paragraph()
+            run = p.add_run(f"{item.get('title', '')}{suffix}")
+            run.bold = True
+            for bullet in item.get("bullets") or []:
+                doc.add_paragraph(str(bullet), style="List Bullet")
+
+    edus = [str(e).strip() for e in (sections.get("education_summary") or []) if str(e).strip()]
+    if edus:
+        doc.add_heading("Education", level=1)
+        for ed in edus:
+            doc.add_paragraph(ed, style="List Bullet")
+
+    certs = [str(c).strip() for c in (sections.get("certifications") or []) if str(c).strip()]
+    if certs:
+        doc.add_heading("Certifications", level=1)
+        for cert in certs:
+            doc.add_paragraph(cert, style="List Bullet")
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def render_tailored_pdf_bytes(tailored: TailoredResume) -> bytes:
+    """Render an approved tailored resume as a searchable, multi-page PDF document via PyMuPDF."""
+    header = _candidate_header_details(tailored.user)
+    sections = tailored.proposed_sections or {}
+    esc = html.escape
+
+    parts: list[str] = [
+        "<style>"
+        "body { font-family: Helvetica, Arial, sans-serif; font-size: 10pt; line-height: 1.4; color: #111827; }"
+        "h1 { font-size: 18pt; margin: 0 0 2pt 0; }"
+        "h2 { font-size: 11pt; text-transform: uppercase; border-bottom: 1px solid #cbd5e1; margin: 12pt 0 4pt 0; padding-bottom: 2pt; }"
+        "p { margin: 3pt 0; }"
+        "ul { margin: 2pt 0 6pt 14pt; padding: 0; }"
+        "li { margin: 1pt 0; }"
+        ".meta { color: #475569; font-size: 9pt; margin-bottom: 8pt; }"
+        ".role { font-weight: bold; margin-top: 5pt; }"
+        "</style>",
+        f"<h1>{esc(header['full_name'])}</h1>",
+    ]
+    if header["headline"]:
+        parts.append(f"<p><em>{esc(header['headline'])}</em></p>")
+    if header["contact_items"]:
+        parts.append(f"<p class='meta'>{esc(' | '.join(header['contact_items']))}</p>")
+
+    summary = str(sections.get("summary") or "").strip()
+    if summary:
+        parts.append(f"<h2>Summary</h2><p>{esc(summary)}</p>")
+
+    skills = [str(s).strip() for s in (sections.get("skills_ordered") or []) if str(s).strip()]
+    if skills:
+        parts.append(f"<h2>Skills</h2><p>{esc(', '.join(skills))}</p>")
+
+    exps = sections.get("experience_highlights") or []
+    if exps:
+        parts.append("<h2>Experience</h2>")
+        for item in exps:
+            period = f" ({item['period']})" if item.get("period") else ""
+            parts.append(f"<p class='role'>{esc(str(item.get('title', '')))} — {esc(str(item.get('organization', '')))}{esc(period)}</p>")
+            bullets = [str(b).strip() for b in (item.get("bullets") or []) if str(b).strip()]
+            if bullets:
+                parts.append("<ul>" + "".join(f"<li>{esc(b)}</li>" for b in bullets) + "</ul>")
+
+    projs = sections.get("project_highlights") or []
+    if projs:
+        parts.append("<h2>Projects</h2>")
+        for item in projs:
+            techs = ", ".join(str(t) for t in (item.get("technologies") or []) if str(t).strip())
+            suffix = f" [{techs}]" if techs else ""
+            parts.append(f"<p class='role'>{esc(str(item.get('title', '')))}{esc(suffix)}</p>")
+            bullets = [str(b).strip() for b in (item.get("bullets") or []) if str(b).strip()]
+            if bullets:
+                parts.append("<ul>" + "".join(f"<li>{esc(b)}</li>" for b in bullets) + "</ul>")
+
+    edus = [str(e).strip() for e in (sections.get("education_summary") or []) if str(e).strip()]
+    if edus:
+        parts.append("<h2>Education</h2><ul>" + "".join(f"<li>{esc(ed)}</li>" for ed in edus) + "</ul>")
+
+    certs = [str(c).strip() for c in (sections.get("certifications") or []) if str(c).strip()]
+    if certs:
+        parts.append("<h2>Certifications</h2><ul>" + "".join(f"<li>{esc(c)}</li>" for c in certs) + "</ul>")
+
+    buf = io.BytesIO()
+    story = pymupdf.Story(html="".join(parts))
+    writer = pymupdf.DocumentWriter(buf)
+    mediabox = pymupdf.paper_rect("letter")
+    where = mediabox + (48, 48, -48, -48)
+    more = 1
+    while more:
+        dev = writer.begin_page(mediabox)
+        more, _ = story.place(where)
+        story.draw(dev, None)
+        writer.end_page()
+    writer.close()
+    return buf.getvalue()
+
+
 def _source_resume_corpus(resume: Resume) -> str:
     ext = getattr(resume, "extraction", None)
-    if ext is None:
+    if ext is None or not ext.is_user_reviewed:
         return ""
     reviewed = ext.reviewed_data or {}
     return "\n".join(
@@ -261,6 +439,8 @@ def _source_resume_corpus(resume: Resume) -> str:
             ext.raw_text or "",
             str(reviewed.get("summary") or ""),
             json.dumps(reviewed.get("skills") or [], default=str),
+            json.dumps(reviewed.get("technical_skills") or [], default=str),
+            json.dumps(reviewed.get("non_technical_skills") or [], default=str),
             json.dumps(reviewed.get("experience") or [], default=str),
             json.dumps(reviewed.get("projects") or [], default=str),
             json.dumps(reviewed.get("education") or [], default=str),
@@ -659,12 +839,16 @@ def approve_tailored_resume(tailored: TailoredResume) -> TailoredResume:
     )
     storage = get_resume_storage()
     backend_name = "supabase" if isinstance(storage, SupabaseResumeStorage) else "local"
-    storage_key = f"users/{tailored.user_id}/tailored/{tailored.id}_{content_hash[:12]}.txt"
-    payload_bytes = (tailored.proposed_plain_text or "").encode("utf-8")
+    storage_key = f"users/{tailored.user_id}/tailored/{tailored.id}_{content_hash[:12]}.docx"
+    payload_bytes = render_tailored_docx_bytes(tailored)
 
     old_key = tailored.storage_key
     old_backend = tailored.storage_backend
-    storage.save(storage_key, payload_bytes, content_type="text/plain; charset=utf-8")
+    storage.save(
+        storage_key,
+        payload_bytes,
+        content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
     if old_key and old_key != storage_key:
         try:
             get_resume_storage(old_backend or None).delete(old_key)

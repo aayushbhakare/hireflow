@@ -246,10 +246,11 @@ def compute_preparation_readiness(preparation: ApplicationPreparation) -> Applic
 
     for m in mappings:
         if m.is_sensitive:
-            if not (m.display_value or "").strip():
+            has_val = bool((m.display_value or "").strip())
+            if m.is_required and not has_val:
                 missing_items.append(f"Provide sensitive declaration: {m.field_label}.")
                 unapproved_sensitive_fields.append(m.field_label)
-            elif not m.is_approved:
+            elif (m.is_required or has_val) and not m.is_approved:
                 required_approvals.append(f"Approve sensitive declaration: {m.field_label}.")
                 unapproved_sensitive_fields.append(m.field_label)
             continue
@@ -285,7 +286,7 @@ def compute_preparation_readiness(preparation: ApplicationPreparation) -> Applic
             "label": "Sensitive declarations handled & approved",
             "passed": not unapproved_sensitive_fields,
             "detail": (
-                "All sensitive declarations approved."
+                "No unapproved sensitive declarations required."
                 if not unapproved_sensitive_fields
                 else f"Needs entry/approval: {', '.join(unapproved_sensitive_fields)}."
             ),

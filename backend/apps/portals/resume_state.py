@@ -24,6 +24,15 @@ def _default_unsupported_notes(portal_label: str) -> str:
     )
 
 
+def provenance_label_for_state(source_method: str) -> str:
+    labels = {
+        PortalResumeState.SOURCE_CONNECTOR_METADATA: "Connector-verified from portal",
+        PortalResumeState.SOURCE_USER_CONFIRMED: "User-confirmed (manual entry — not independently verified by portal)",
+        PortalResumeState.SOURCE_NOT_SUPPORTED: "Unverified — automatic portal inspection unavailable",
+    }
+    return labels.get(source_method, "Unverified — automatic portal inspection unavailable")
+
+
 def inspect_portal_resume_state(connection: PortalConnection) -> PortalResumeState:
     """Return an honest state record for the resume active on a connected portal."""
     meta = PORTAL_MAP.get(connection.portal, {})
@@ -121,6 +130,21 @@ def confirm_portal_resume_state(
         else PortalResumeState.STATUS_REQUIRES_USER_ACTION
     )
 
+    if resolved_status in {PortalResumeState.STATUS_UNKNOWN, PortalResumeState.STATUS_REQUIRES_USER_ACTION}:
+        state.status = resolved_status
+        state.source_method = PortalResumeState.SOURCE_NOT_SUPPORTED
+        state.matched_library_resume = None
+        state.detected_resume_name = ""
+        state.detected_resume_version = ""
+        state.comparison_notes = (notes or "").strip() or _default_unsupported_notes(
+            PORTAL_MAP.get(connection.portal, {}).get("label", connection.portal.title())
+        )
+        state.user_confirmed = False
+        state.user_confirmed_at = None
+        state.last_inspected_at = now
+        state.save()
+        return state
+
     state.status = resolved_status
     state.source_method = PortalResumeState.SOURCE_USER_CONFIRMED
     state.matched_library_resume = matched_library_resume
@@ -172,6 +196,7 @@ def compare_portal_resume_with_recommendation(
             "connection_status": connection.status if connection else "not_connected",
             "portal_resume_state": PortalResumeState.STATUS_NOT_APPLICABLE,
             "source_method": PortalResumeState.SOURCE_NOT_SUPPORTED,
+            "provenance_label": "Not applicable — per-application ATS upload",
             "uses_portal_profile_default": False,
             "per_application_upload_supported": True,
             "resume_handling_mode": connection.resume_handling_mode if connection else None,
@@ -203,6 +228,7 @@ def compare_portal_resume_with_recommendation(
             "connection_status": "not_connected",
             "portal_resume_state": PortalResumeState.STATUS_REQUIRES_USER_ACTION,
             "source_method": PortalResumeState.SOURCE_NOT_SUPPORTED,
+            "provenance_label": provenance_label_for_state(PortalResumeState.SOURCE_NOT_SUPPORTED),
             "uses_portal_profile_default": True,
             "per_application_upload_supported": False,
             "resume_handling_mode": None,
@@ -236,6 +262,7 @@ def compare_portal_resume_with_recommendation(
         "connection_status": connection.status,
         "portal_resume_state": state.status,
         "source_method": state.source_method,
+        "provenance_label": provenance_label_for_state(state.source_method),
         "uses_portal_profile_default": not meta.get("per_application_resume_selection", False),
         "per_application_upload_supported": bool(meta.get("per_application_resume_selection", False)),
         "resume_handling_mode": connection.resume_handling_mode,
@@ -292,6 +319,11 @@ def compare_portal_resume_with_recommendation(
             )
         )
         portal_resume_desc = state.detected_resume_name or matched_title or "Confirmed resume"
+        prefix = (
+            f"User-confirmed {label} resume ('{portal_resume_desc}')"
+            if state.source_method == PortalResumeState.SOURCE_USER_CONFIRMED
+            else f"{label} profile resume ('{portal_resume_desc}')"
+        )
         if is_match:
             return {
                 **base,
@@ -299,8 +331,7 @@ def compare_portal_resume_with_recommendation(
                 "requires_user_action": False,
                 "action_required_reason": "",
                 "explanation": (
-                    f"{label} profile resume ('{portal_resume_desc}') matches HireFlow's recommended "
-                    f"resume ('{recommended_resume.title}')."
+                    f"{prefix} matches HireFlow's recommended resume ('{recommended_resume.title}')."
                 ),
             }
 
@@ -310,11 +341,11 @@ def compare_portal_resume_with_recommendation(
             "comparison_result": "mismatch",
             "requires_user_action": True,
             "action_required_reason": (
-                f"{label} currently uses '{portal_resume_desc}', which differs from recommended '{recommended_resume.title}'."
+                f"{prefix} differs from recommended '{recommended_resume.title}'."
             ),
             "explanation": (
-                f"{label} currently holds '{portal_resume_desc}', whereas HireFlow recommends "
-                f"'{recommended_resume.title}' for this job. Review and manually update the portal resume before applying; "
+                f"{prefix} does not match HireFlow's recommended '{recommended_resume.title}' for this job. "
+                "Review and manually update the portal resume before applying; "
                 "HireFlow will never replace your portal resume automatically."
             ),
         }

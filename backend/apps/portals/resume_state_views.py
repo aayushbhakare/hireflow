@@ -12,6 +12,7 @@ from .resume_state import (
     compare_portal_resume_with_recommendation,
     confirm_portal_resume_state,
     inspect_portal_resume_state,
+    provenance_label_for_state,
 )
 from .serializers import reject_forbidden_secret_keys
 
@@ -22,6 +23,7 @@ class PortalResumeStateSerializer(serializers.ModelSerializer):
     connection_status = serializers.CharField(source="connection.status", read_only=True)
     matched_library_resume_id = serializers.UUIDField(read_only=True)
     matched_library_resume_title = serializers.SerializerMethodField()
+    provenance_label = serializers.SerializerMethodField()
 
     class Meta:
         model = PortalResumeState
@@ -33,6 +35,7 @@ class PortalResumeStateSerializer(serializers.ModelSerializer):
             "connection_status",
             "status",
             "source_method",
+            "provenance_label",
             "detected_resume_name",
             "detected_resume_version",
             "matched_library_resume_id",
@@ -51,6 +54,9 @@ class PortalResumeStateSerializer(serializers.ModelSerializer):
 
     def get_matched_library_resume_title(self, obj: PortalResumeState) -> str | None:
         return obj.matched_library_resume.title if obj.matched_library_resume else None
+
+    def get_provenance_label(self, obj: PortalResumeState) -> str:
+        return provenance_label_for_state(obj.source_method)
 
 
 class PortalResumeStateConfirmSerializer(serializers.Serializer):

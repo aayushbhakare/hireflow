@@ -1,9 +1,12 @@
 from datetime import date
+import io
 import json
 import tempfile
 from unittest.mock import patch
 
 from celery.exceptions import SoftTimeLimitExceeded
+from docx import Document
+import pymupdf
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db import OperationalError
@@ -335,6 +338,158 @@ class Phase9ResumeRecommendationTests(APITestCase):
         self.assertFalse(res.json()["is_stale"])
         self.assertEqual(float(res.json()["fit_score"]), initial_score)
 
+    def test_recommendation_edge_cases_mandatory_nontechnical_unreviewed_and_gibberish(self):
+        # 1. Explicit mandatory skill (only 1-2 skills!) with zero overlap across profile+resumes -> no_suitable_resume
+        rust_job = _create_job(
+            self.user,
+            title="Systems Engineer",
+            required_skills=["Rust", "WebAssembly"],
+            description="Systems role requiring mandatory Rust and WebAssembly programming.",
+        )
+        rust_job.analysis.structured_data["technical_requirements"] = {
+            "programming_languages": [{"name": "Rust", "classification": "mandatory", "evidence": "Rust"}],
+            "frameworks": [],
+            "databases": [],
+            "tools": [],
+            "required_skills": [{"name": "WebAssembly", "evidence": "WebAssembly"}],
+            "preferred_skills": [],
+        }
+        rust_job.analysis.save(update_fields=["structured_data"])
+        _create_resume(
+            self.user,
+            title="Python Django Resume",
+            raw_text="Python Django REST APIs PostgreSQL FinScale Corp B.Tech Computer Science",
+            skills=["Python", "Django", "PostgreSQL"],
+        )
+        rec_rust = run_resume_recommendation(request_resume_recommendation(user=self.user, job=rust_job)[0])
+        self.assertEqual(rec_rust.outcome, ResumeRecommendation.OUTCOME_NO_SUITABLE)
+        self.assertIsNone(rec_rust.recommended_resume)
+
+        # 2. Job with NO mandatory skills does not automatically reject -> recommends relevant resume!
+        open_job = _create_job(
+            self.user,
+            title="Backend Software Developer",
+            required_skills=[],
+            description="General backend software developer role building APIs and cloud databases.",
+        )
+        open_job.analysis.structured_data["technical_requirements"] = {
+            "programming_languages": [],
+            "frameworks": [],
+            "databases": [],
+            "tools": [],
+            "required_skills": [],
+            "preferred_skills": [],
+        }
+        open_job.analysis.save(update_fields=["structured_data"])
+        open_job.required_skills = []
+        open_job.save(update_fields=["required_skills"])
+        rec_open = run_resume_recommendation(request_resume_recommendation(user=self.user, job=open_job)[0])
+        self.assertEqual(rec_open.outcome, ResumeRecommendation.OUTCOME_RECOMMENDED)
+
+        # 3. Non-technical role matches non-technical resume over engineering resume!
+        hr_user = User.objects.create_user(email="nontech@example.com", password="StrongPassword!1", is_email_verified=True)
+        hr_prof = CandidateProfile.objects.create(
+            user=hr_user,
+            full_name="Maya HR",
+            headline="People Operations Specialist",
+            summary="Human resources, talent acquisition, onboarding, and employee engagement.",
+        )
+        Skill.objects.create(profile=hr_prof, name="Talent Acquisition", category=Skill.CATEGORY_NON_TECHNICAL)
+        Skill.objects.create(profile=hr_prof, name="Employee Onboarding", category=Skill.CATEGORY_NON_TECHNICAL)
+        Education.objects.create(profile=hr_prof, institution="State University", degree="MBA", field_of_study="Human Resources")
+        hr_resume = _create_resume(
+            hr_user,
+            title="HR Operations Specialist CV",
+            raw_text="Managed talent acquisition, recruiting pipelines, candidate onboarding, stakeholder alignment, and HR policy compliance.",
+            skills=["Talent Acquisition", "Employee Onboarding", "Recruiting"],
+            experience=[{"role_title": "People Operations Lead", "company": "StaffCo", "description": "Led onboarding and recruiting."}],
+            education=[{"degree": "MBA", "field_of_study": "Human Resources", "institution": "State University"}],
+        )
+        eng_alt = _create_resume(
+            hr_user,
+            title="C++ Firmware Resume",
+            raw_text="Embedded C firmware microcontroller SPI I2C UART hardware drivers.",
+            skills=["Embedded C", "SPI", "I2C"],
+            is_preferred=True,
+        )
+        hr_job = _create_job(
+            hr_user,
+            title="HR Operations Coordinator",
+            required_skills=[],
+            min_exp=1.0,
+            description="Coordinate recruiting pipelines, candidate onboarding, and employee engagement policies.",
+        )
+        hr_job.required_skills = []
+        hr_job.save(update_fields=["required_skills"])
+        hr_job.analysis.structured_data["technical_requirements"] = {
+            "programming_languages": [],
+            "frameworks": [],
+            "databases": [],
+            "tools": [],
+            "required_skills": [],
+            "preferred_skills": [],
+        }
+        hr_job.analysis.structured_data["other_requirements"]["responsibilities"] = [
+            {"text": "Coordinate recruiting pipelines and employee onboarding workflows", "classification": "mandatory", "evidence": "onboarding"}
+        ]
+        hr_job.analysis.save(update_fields=["structured_data"])
+        rec_hr = run_resume_recommendation(request_resume_recommendation(user=hr_user, job=hr_job)[0])
+        self.assertEqual(rec_hr.outcome, ResumeRecommendation.OUTCOME_RECOMMENDED)
+        self.assertEqual(rec_hr.recommended_resume_id, hr_resume.id)
+        self.assertNotEqual(rec_hr.recommended_resume_id, eng_alt.id)
+
+        # 4. Sole resume with gibberish/zero relevant evidence is NOT recommended just because it's the only resume!
+        gib_user = User.objects.create_user(email="gibberish@example.com", password="StrongPassword!1", is_email_verified=True)
+        _create_resume(
+            gib_user,
+            title="Random Unrelated Upload",
+            raw_text="Lorem ipsum dolor sit amet xyz123 unrelated hobbies baking gardening",
+            skills=["Gardening"],
+            is_user_reviewed=False,
+        )
+        gib_job = _create_job(gib_user, title="Staff Backend Engineer", required_skills=[], description="Architect distributed services and APIs.")
+        gib_job.required_skills = []
+        gib_job.save(update_fields=["required_skills"])
+        gib_job.analysis.structured_data["technical_requirements"] = {
+            "programming_languages": [],
+            "frameworks": [],
+            "databases": [],
+            "tools": [],
+            "required_skills": [],
+            "preferred_skills": [],
+        }
+        gib_job.analysis.save(update_fields=["structured_data"])
+        rec_gib = run_resume_recommendation(request_resume_recommendation(user=gib_user, job=gib_job)[0])
+        self.assertEqual(rec_gib.outcome, ResumeRecommendation.OUTCOME_NO_SUITABLE)
+        self.assertIsNone(rec_gib.recommended_resume)
+
+        # 5. Unreviewed resume information is never silently copied into verified fields or tailored content.
+        unrev_user = User.objects.create_user(email="unrev@example.com", password="StrongPassword!1", is_email_verified=True)
+        unrev_prof = CandidateProfile.objects.create(user=unrev_user, full_name="Verified NameOnly", is_verified=True)
+        Skill.objects.create(profile=unrev_prof, name="Python", category=Skill.CATEGORY_TECHNICAL, is_verified=True)
+        unrev_res = _create_resume(
+            unrev_user,
+            title="Unreviewed Draft CV",
+            raw_text="Python Django Senior Engineer with SecretUnverifiedCert and phone +1000000000",
+            skills=["Python", "UnreviewedGoSkill"],
+            reviewed_personal={"full_name": "Verified NameOnly", "phone": "+1000000000"},
+            is_user_reviewed=False,
+        )
+        unrev_job = _create_job(unrev_user, title="Python Developer", required_skills=["Python"])
+        rec_unrev = run_resume_recommendation(request_resume_recommendation(user=unrev_user, job=unrev_job)[0])
+        self.assertTrue(rec_unrev.has_unverified_warnings)
+        prep_unrev, _ = request_application_preparation(user=unrev_user, job=unrev_job)
+        prep_unrev = run_application_preparation(prep_unrev, use_ai_answers=False)
+        phone_map = prep_unrev.field_mappings.get(field_key="phone")
+        self.assertEqual(phone_map.display_value, "")
+        self.assertEqual(phone_map.verification_status, "missing")
+        # Tailored resume proposal also ignores unreviewed skills!
+        tailored_unrev = TailoredResume.objects.create(
+            user=unrev_user, canonical_job=unrev_job, source_resume=unrev_res, version_number=1
+        )
+        tailored_unrev = run_resume_tailoring(tailored_unrev, use_ai=False)
+        self.assertNotIn("UnreviewedGoSkill", tailored_unrev.proposed_sections.get("skills_ordered", []))
+
 
 @override_settings(GEMINI_API_KEY="", GROQ_API_KEY="")
 class Phase9TailoringAndPreparationTests(APITestCase):
@@ -434,6 +589,28 @@ class Phase9TailoringAndPreparationTests(APITestCase):
                 self.assertEqual(dl_ok.status_code, status.HTTP_200_OK)
                 self.assertEqual(dl_ok["X-Content-Type-Options"], "nosniff")
                 self.assertEqual(dl_ok["Cache-Control"], "private, no-store")
+                self.assertIn(".docx", dl_ok["Content-Disposition"])
+                docx_obj = Document(io.BytesIO(dl_ok.content))
+                docx_text = "\n".join(p.text for p in docx_obj.paragraphs)
+                self.assertIn("Aayush Engineer", docx_text)
+                self.assertIn("Senior Backend Developer", docx_text)
+                self.assertIn("2021 - Present", docx_text)
+                self.assertIn("AWS Solutions Architect Associate", docx_text)
+
+                dl_pdf = self.client.get(f"{download_url}?export=pdf")
+                self.assertEqual(dl_pdf.status_code, status.HTTP_200_OK)
+                self.assertEqual(dl_pdf["Content-Type"], "application/pdf")
+                self.assertIn(".pdf", dl_pdf["Content-Disposition"])
+                pdf_doc = pymupdf.open(stream=dl_pdf.content, filetype="pdf")
+                pdf_text = "\n".join(page.get_text() for page in pdf_doc)
+                self.assertIn("Aayush Engineer", pdf_text)
+                self.assertIn("Senior Backend Developer", pdf_text)
+                self.assertIn("2021 - Present", pdf_text)
+
+                dl_txt = self.client.get(f"{download_url}?export=txt")
+                self.assertEqual(dl_txt.status_code, status.HTTP_200_OK)
+                self.assertIn("text/plain", dl_txt["Content-Type"])
+                self.assertEqual(self.client.get(f"{download_url}?export=exe").status_code, status.HTTP_400_BAD_REQUEST)
 
                 # Editing tailored sections MUST clear previous approval!
                 new_sections = {**approve_res.json()["proposed_sections"], "summary": "Updated summary line."}
@@ -482,6 +659,10 @@ class Phase9TailoringAndPreparationTests(APITestCase):
             destination_source="naukri",
             destination_connector="naukri",
             location="Pune",
+            description=(
+                "We are hiring a Senior Python Engineer. Mandatory required skills: Python, Django, PostgreSQL. "
+                "Requires B.Tech in Computer Science and 2+ years experience. Visa sponsorship available if needed."
+            ),
         )
         # Create phone conflict on resume extraction -> MUST flag conflict without altering verified profile!
         ext = self.resume.extraction
@@ -491,27 +672,26 @@ class Phase9TailoringAndPreparationTests(APITestCase):
         prep, _ = request_application_preparation(user=self.user, job=naukri_job)
         prep = run_application_preparation(prep, use_ai_answers=False)
 
-        # Must be needs_user_input (because conflict + empty sensitive declarations exist!)
+        # Must be needs_user_input (because conflict + requested visa_sponsorship declaration exist!)
         self.assertEqual(prep.status, ApplicationPreparation.STATUS_NEEDS_USER_INPUT)
         self.assertTrue(any("Conflict" in c for c in prep.conflicts))
         self.profile.refresh_from_db()
         self.assertEqual(self.profile.phone, "+919999990001")  # Verified profile NEVER overwritten!
 
-        # Verify sensitive declarations exist, require approval, and are blank by default.
-        sens_fields = prep.field_mappings.filter(is_sensitive=True)
-        self.assertEqual(sens_fields.count(), 4)
-        self.assertTrue(all(not f.display_value and not f.is_approved for f in sens_fields))
+        # Verify sensitive placeholders exist: only visa_sponsorship is required by the job; others are optional!
+        sens_map = {m.field_key: m for m in prep.field_mappings.filter(is_sensitive=True)}
+        self.assertEqual(len(sens_map), 4)
+        self.assertTrue(sens_map["visa_sponsorship"].is_required)
+        self.assertFalse(sens_map["background_check_consent"].is_required)
+        self.assertTrue(all(not f.display_value and not f.is_approved for f in sens_map.values()))
 
-        # Resolve conflict + approve all sensitive declarations + approve all answers -> still blocked/needs_approval until portal confirmed!
+        # Resolve conflict + approve ONLY job-requested visa_sponsorship + approve answers (leaving optional sensitive fields empty!).
         self.client.force_authenticate(user=self.user)
         prep_url = reverse("application-preparation-detail", args=[prep.id])
         patch_payload = {
             "field_updates": [
                 {"field_key": "phone", "display_value": "+919999990001", "is_approved": True},
-                {"field_key": "work_authorization", "display_value": "Authorized in India", "is_approved": True},
                 {"field_key": "visa_sponsorship", "display_value": "No sponsorship required", "is_approved": True},
-                {"field_key": "background_check_consent", "display_value": "Consented when requested", "is_approved": True},
-                {"field_key": "legal_attestation", "display_value": "Attested accurate", "is_approved": True},
             ],
             "answer_updates": [
                 {"id": str(ans.id), "edited_answer": ans.effective_answer or "Confirmed", "is_approved": True}
@@ -520,7 +700,7 @@ class Phase9TailoringAndPreparationTests(APITestCase):
         }
         p1 = self.client.patch(prep_url, patch_payload, format="json")
         self.assertEqual(p1.status_code, status.HTTP_200_OK)
-        self.assertEqual(p1.json()["status"], ApplicationPreparation.STATUS_NEEDS_APPROVAL)  # Portal resume still unknown!
+        self.assertEqual(p1.json()["status"], ApplicationPreparation.STATUS_NEEDS_APPROVAL)  # Only portal confirmation remains!
 
         # Confirm mismatched resume on Naukri -> status becomes BLOCKED!
         alt_res = _create_resume(
@@ -550,6 +730,72 @@ class Phase9TailoringAndPreparationTests(APITestCase):
         self.assertEqual(p2.json()["status"], ApplicationPreparation.STATUS_NEEDS_APPROVAL)
         first_ans.refresh_from_db()
         self.assertFalse(first_ans.is_approved)
+
+    def test_sensitive_declaration_readiness_for_background_check_legal_and_optional_cases(self):
+        self.client.force_authenticate(user=self.user)
+        # 1. Job without any sensitive declaration requests: reaches READY without filling optional sensitive placeholders!
+        clean_job = _create_job(
+            self.user,
+            title="Python Microservices Engineer",
+            description="Hiring Python Django PostgreSQL engineer for API platform development.",
+        )
+        p_clean = run_application_preparation(request_application_preparation(user=self.user, job=clean_job)[0], use_ai_answers=False)
+        for m in p_clean.field_mappings.filter(is_sensitive=True):
+            self.assertFalse(m.is_required)
+        res_clean = self.client.patch(
+            reverse("application-preparation-detail", args=[p_clean.id]),
+            {
+                "answer_updates": [
+                    {"id": str(a.id), "edited_answer": a.effective_answer, "is_approved": True}
+                    for a in p_clean.answers.all()
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res_clean.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_clean.json()["status"], ApplicationPreparation.STATUS_READY)
+
+        # 2. Job requesting background-check consent + legal attestation blocks readiness until entered and approved.
+        bg_job = _create_job(
+            self.user,
+            title="FinTech Python Engineer",
+            description=(
+                "Building Python Django APIs. Mandatory background check required before onboarding, "
+                "and applicants must sign an application legal attestation."
+            ),
+        )
+        p_bg = run_application_preparation(request_application_preparation(user=self.user, job=bg_job)[0], use_ai_answers=False)
+        sens_bg = {m.field_key: m for m in p_bg.field_mappings.filter(is_sensitive=True)}
+        self.assertTrue(sens_bg["background_check_consent"].is_required)
+        self.assertTrue(sens_bg["legal_attestation"].is_required)
+        self.assertFalse(sens_bg["visa_sponsorship"].is_required)
+        self.assertFalse(sens_bg["work_authorization"].is_required)
+        self.assertEqual(p_bg.status, ApplicationPreparation.STATUS_NEEDS_USER_INPUT)
+
+        # Approving answers alone still leaves readiness waiting on background_check_consent and legal_attestation!
+        r_partial = self.client.patch(
+            reverse("application-preparation-detail", args=[p_bg.id]),
+            {
+                "answer_updates": [
+                    {"id": str(a.id), "edited_answer": a.effective_answer or "Confirmed", "is_approved": True}
+                    for a in p_bg.answers.all()
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(r_partial.json()["status"], ApplicationPreparation.STATUS_NEEDS_USER_INPUT)
+
+        r_done = self.client.patch(
+            reverse("application-preparation-detail", args=[p_bg.id]),
+            {
+                "field_updates": [
+                    {"field_key": "background_check_consent", "display_value": "Consent granted", "is_approved": True},
+                    {"field_key": "legal_attestation", "display_value": "Attested accurate", "is_approved": True},
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(r_done.json()["status"], ApplicationPreparation.STATUS_READY)
 
     def test_ineligible_and_sensitive_questions_never_auto_ready_or_guessed(self):
         # Create job requiring 10+ years experience -> ineligible

@@ -994,8 +994,9 @@ legend {
   color: var(--text-secondary);
 }
 
-.field-map-input {
-  min-width: 190px;
+input.field-map-input {
+  width: max(100%, 210px);
+  min-width: 210px;
 }
 
 @media (max-width: 768px) {

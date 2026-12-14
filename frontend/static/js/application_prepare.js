@@ -66,9 +66,17 @@
 
   function syncPolling() {
     if (shouldPoll() && state.pollTimer === null) {
-      state.pollTimer = setInterval(() => loadAll({ quiet: true }), 2500);
+      state.pollTimer = setInterval(() => loadAll({ quiet: true }), 800);
     } else if (!shouldPoll()) {
       stopPolling();
+    }
+  }
+
+  async function waitForSettled(maxTicks = 12, delayMs = 250) {
+    for (let i = 0; i < maxTicks; i += 1) {
+      await loadAll({ quiet: true });
+      if (!shouldPoll()) return;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
 
@@ -357,9 +365,9 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({}),
             });
+            await waitForSettled();
             close(true);
             showBanner(banner, "Portal resume confirmation recorded and preparation refreshed.", "success");
-            await loadAll({ quiet: true });
           } catch (err) {
             showBanner(errBox, err.message, "error");
           } finally {
@@ -402,6 +410,14 @@
       el("div", { className: "meta-kv-item" }, [
         el("span", { className: "meta-kv-label", textContent: "Comparison Outcome" }),
         el("span", { className: `badge ${statusBadgeClass(pComp.comparison_result)}`, textContent: labelize(pComp.comparison_result) }),
+      ]),
+      el("div", { className: "meta-kv-item" }, [
+        el("span", { className: "meta-kv-label", textContent: "Source / Provenance" }),
+        el("span", {
+          className: "meta-kv-value",
+          textContent: (pComp.provenance_label || labelize(pComp.source_method)) +
+            (pComp.user_confirmed_at ? ` (${new Date(pComp.user_confirmed_at).toLocaleString()})` : ""),
+        }),
       ]),
     ]);
     container.appendChild(grid);
@@ -585,9 +601,23 @@
         : null,
       latest.approval_valid
         ? el("a", {
-            href: `/api/tailored-resumes/${latest.id}/download/`,
+            href: `/api/tailored-resumes/${latest.id}/download/?export=docx`,
+            className: "btn btn-primary btn-sm",
+            textContent: "Download DOCX",
+          })
+        : null,
+      latest.approval_valid
+        ? el("a", {
+            href: `/api/tailored-resumes/${latest.id}/download/?export=pdf`,
             className: "btn btn-secondary btn-sm",
-            textContent: "Download Approved (.txt)",
+            textContent: "Download PDF",
+          })
+        : null,
+      latest.approval_valid
+        ? el("a", {
+            href: `/api/tailored-resumes/${latest.id}/download/?export=txt`,
+            className: "btn btn-secondary btn-sm",
+            textContent: "Text Preview (.txt)",
           })
         : null,
     ]);
@@ -626,7 +656,13 @@
 
       const labelCell = el("div", {}, [
         el("strong", { textContent: m.field_label }),
-        m.is_sensitive ? el("span", { className: "badge badge--unknown", style: "margin-left: 0.4rem;", textContent: "Sensitive" }) : null,
+        m.is_sensitive
+          ? el("span", {
+              className: `badge ${m.is_required ? "badge--mandatory" : "badge--informational"}`,
+              style: "margin-left: 0.4rem;",
+              textContent: m.is_required ? "Sensitive · Required by job" : "Sensitive · Optional",
+            })
+          : null,
         m.notes ? el("div", { className: "muted", textContent: m.notes }) : null,
       ]);
 

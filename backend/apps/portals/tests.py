@@ -285,8 +285,10 @@ class PortalResumeStateTests(APITestCase):
         self.assertEqual(data["status"], PortalResumeState.STATUS_UNKNOWN)
         self.assertEqual(data["source_method"], PortalResumeState.SOURCE_NOT_SUPPORTED)
         self.assertFalse(data["user_confirmed"])
+        self.assertIn("Unverified", data["provenance_label"])
         self.assertTrue(data["comparison"]["requires_user_action"])
         self.assertEqual(data["comparison"]["comparison_result"], "unknown")
+        self.assertIn("Unverified", data["comparison"]["provenance_label"])
 
         # Company portal reports not_applicable for per-application upload ATS
         comp_res = self.client.get(reverse("portal-resume-state", args=[self.company_a.id]))
@@ -330,9 +332,22 @@ class PortalResumeStateTests(APITestCase):
             format="json",
         )
         self.assertEqual(match_confirm.status_code, status.HTTP_200_OK)
+        self.assertTrue(match_confirm.json()["user_confirmed"])
+        self.assertIsNotNone(match_confirm.json()["user_confirmed_at"])
+        self.assertEqual(match_confirm.json()["source_method"], PortalResumeState.SOURCE_USER_CONFIRMED)
+        self.assertIn("User-confirmed", match_confirm.json()["provenance_label"])
         comp_match = compare_portal_resume_with_recommendation(self.naukri_a, self.resume_backend)
         self.assertEqual(comp_match["comparison_result"], "match")
         self.assertFalse(comp_match["requires_user_action"])
+        self.assertIn("User-confirmed", comp_match["explanation"])
+        self.assertIn("User-confirmed", comp_match["provenance_label"])
+
+        # Setting status explicitly to unknown leaves confirmation false
+        unk = self.client.post(confirm_url, {"status": "unknown"}, format="json")
+        self.assertEqual(unk.status_code, status.HTTP_200_OK)
+        self.assertEqual(unk.json()["status"], PortalResumeState.STATUS_UNKNOWN)
+        self.assertFalse(unk.json()["user_confirmed"])
+        self.assertEqual(unk.json()["source_method"], PortalResumeState.SOURCE_NOT_SUPPORTED)
 
         # Clear confirmation -> returns cleanly to unknown
         cleared = self.client.post(confirm_url, {"clear_confirmation": True}, format="json")

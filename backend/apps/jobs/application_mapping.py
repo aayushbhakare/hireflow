@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 from apps.candidates.models import CandidateProfile, Education
@@ -12,24 +13,49 @@ SENSITIVE_FIELD_SPECS: list[dict[str, str]] = [
     {
         "field_key": "work_authorization",
         "field_label": "Work Authorization Status",
-        "notes": "Sensitive legal eligibility declaration. Enter your exact authorization status and approve explicitly.",
+        "pattern": r"\b(work authorization|authorized to work|right to work|citizenship|employment eligibility|work permit|security clearance)\b",
+        "notes_required": "Requested by this job — enter your exact authorization status and approve explicitly.",
+        "notes_optional": "Optional sensitive placeholder (not requested in job text); leave blank unless needed.",
     },
     {
         "field_key": "visa_sponsorship",
         "field_label": "Visa Sponsorship Requirement",
-        "notes": "Sensitive immigration declaration. Specify whether sponsorship is required and approve explicitly.",
+        "pattern": r"\b(visa sponsorship|sponsor(?:ing)?\s+(?:a\s+)?visa|sponsorship|h-?1b|work visa)\b",
+        "notes_required": "Requested by this job — specify whether sponsorship is required and approve explicitly.",
+        "notes_optional": "Optional sensitive placeholder (not requested in job text); leave blank unless needed.",
     },
     {
         "field_key": "background_check_consent",
         "field_label": "Background Check Consent",
-        "notes": "Requires your explicit consent decision; HireFlow never auto-consents to legal checks.",
+        "pattern": r"\b(background check|background screening|criminal(?: history| background)? check|drug screen(?:ing)?)\b",
+        "notes_required": "Requested by this job — requires your explicit consent decision; HireFlow never auto-consents.",
+        "notes_optional": "Optional sensitive placeholder (not requested in job text); leave blank unless needed.",
     },
     {
         "field_key": "legal_attestation",
         "field_label": "Application Accuracy & Legal Attestations",
-        "notes": "Confirm you are ready to attest accuracy on the external application form.",
+        "pattern": r"\b(legal attestation|attest(?:ation)?|certify that all|truthfulness declaration|under penalty of perjury|equal employment opportunity|eeo consent)\b",
+        "notes_required": "Requested by this job — confirm you are ready to attest accuracy on the external form.",
+        "notes_optional": "Optional sensitive placeholder (not requested in job text); leave blank unless needed.",
     },
 ]
+
+
+def _detect_requested_sensitive_fields(job: CanonicalJob) -> set[str]:
+    chunks = [job.description or ""]
+    analysis = getattr(job, "analysis", None)
+    if analysis and isinstance(analysis.structured_data, dict):
+        other_req = analysis.structured_data.get("other_requirements") or {}
+        for key in ("additional_conditions", "required_qualifications", "preferred_qualifications"):
+            for item in other_req.get(key) or []:
+                if isinstance(item, dict) and item.get("text"):
+                    chunks.append(str(item["text"]))
+    corpus = "\n".join(chunks)
+    requested: set[str] = set()
+    for spec in SENSITIVE_FIELD_SPECS:
+        if re.search(spec["pattern"], corpus, re.IGNORECASE):
+            requested.add(spec["field_key"])
+    return requested
 
 
 def _confirmed_personal_value(selected_resume: Resume | None, key: str) -> str:
@@ -385,10 +411,12 @@ def build_application_field_mappings(
         )
         saved_items.append(item)
 
-    # Always include sensitive declaration placeholders requiring explicit user input & approval.
+    # Include sensitive declaration placeholders; only mark required when requested by the job.
+    requested_sensitive = _detect_requested_sensitive_fields(job)
     for sens in SENSITIVE_FIELD_SPECS:
         order += 1
         key = sens["field_key"]
+        is_req = key in requested_sensitive
         existing = existing_map.get(key)
         preserved_val = (existing.display_value or "").strip() if existing else ""
         preserved_approved = bool(existing and existing.is_approved and preserved_val)
@@ -414,12 +442,12 @@ def build_application_field_mappings(
                 "source_type": src_type,
                 "source_reference": "Explicit user declaration" if preserved_val else "",
                 "verification_status": ver_status,
-                "is_required": True,
+                "is_required": is_req,
                 "is_sensitive": True,
                 "requires_user_approval": True,
                 "is_approved": preserved_approved,
                 "conflict_details": {},
-                "notes": sens["notes"][:255],
+                "notes": (sens["notes_required"] if is_req else sens["notes_optional"])[:255],
                 "display_order": order,
             },
         )

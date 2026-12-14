@@ -251,9 +251,22 @@ def _score_single_resume(
     all_available_skills = resume_skills | cand.skill_keys
     verified_only_skills = cand.skill_keys
 
-    # 1. Technical skills alignment (weight 24).
+    # 1. Capability / skills alignment (weight 24). Works for both technical and non-technical roles.
     target_skills = job_snap.mandatory_skills + job_snap.preferred_skills + job_snap.informational_skills
     job_skill_keys = list(dict.fromkeys(s["key"] for s in target_skills if s.get("key")))
+    non_tech_cand_keys = {normalize_skill_key(s["name"]) for s in cand.non_technical_skills if normalize_skill_key(s["name"])}
+    extra_desc = f" {job_snap.raw_description[:1200]}" if (not job_skill_keys or not job_snap.responsibilities) else ""
+    domain_text = (
+        f"{job_snap.title} {job_snap.industry}{extra_desc} "
+        + " ".join(r["text"] for r in job_snap.responsibilities[:8])
+        + " "
+        + " ".join(q["text"] for q in job_snap.required_qualifications[:6])
+        + " "
+        + " ".join(q["text"] for q in job_snap.preferred_qualifications[:6])
+    )
+    domain_keywords = meaningful_keywords(domain_text)
+    matched_domain_kw = [kw for kw in domain_keywords if kw in corpus_lower]
+
     matched_resume_skills: list[str] = []
     matched_profile_only_skills: list[str] = []
     missing_skills: list[str] = []
@@ -262,17 +275,31 @@ def _score_single_resume(
         in_resume = sk_key in resume_skills or text_contains_skill(corpus_lower, sk_key)
         if in_resume:
             matched_resume_skills.append(sk_key)
-        elif sk_key in verified_only_skills:
+        elif sk_key in (verified_only_skills | non_tech_cand_keys):
             matched_profile_only_skills.append(sk_key)
         else:
             missing_skills.append(sk_key)
 
+    direct_evidence_hits = len(matched_resume_skills) + len(matched_domain_kw)
+    raw_word_count = len([w for w in sig["raw_text"].split() if len(w) >= 2])
+    has_meaningful_evidence = bool(
+        raw_word_count >= 4
+        and (
+            direct_evidence_hits > 0
+            or (not domain_keywords and not job_skill_keys and (resume_skills or sig["experiences"] or sig["projects"]))
+        )
+    )
+
     if job_skill_keys:
-        # Credit skills highlighted directly in the resume strongly; verified profile skills count half as fallback evidence.
+        # Credit skills highlighted directly in the resume strongly; verified profile skills count as fallback evidence.
         skill_ratio = (len(matched_resume_skills) + 0.45 * len(matched_profile_only_skills)) / len(job_skill_keys)
         skill_ratio = min(1.0, skill_ratio)
+    elif domain_keywords:
+        domain_ratio = min(1.0, len(matched_domain_kw) / max(1, min(len(domain_keywords), 6)))
+        non_tech_bonus = 0.25 if (resume_skills or non_tech_cand_keys) and matched_domain_kw else 0.0
+        skill_ratio = min(1.0, 0.75 * domain_ratio + non_tech_bonus)
     else:
-        skill_ratio = 0.7 if resume_skills else 0.4
+        skill_ratio = 0.6 if (resume_skills or non_tech_cand_keys) else 0.2
 
     # 2. Experience alignment (weight 16).
     exp_count = len(sig["experiences"]) + (0.5 * len(sig["internships"]))
@@ -349,13 +376,17 @@ def _score_single_resume(
             ):
                 cert_matches += 1
         cert_ratio = min(1.0, cert_matches / len(job_snap.certifications))
+    elif not has_meaningful_evidence:
+        cert_ratio = 0.2
     else:
         cert_ratio = 1.0 if (sig["certifications"] or cand.certifications) else 0.6
 
     # 7. Seniority alignment (weight 6).
     sen = (job_snap.seniority or "unknown").lower()
     total_yrs = cand.work_experience_years + (0.5 * cand.internship_years)
-    if sen == "unknown":
+    if not has_meaningful_evidence:
+        sen_ratio = 0.2
+    elif sen == "unknown":
         sen_ratio = 0.75
     elif sen in {"fresher", "junior"}:
         sen_ratio = 1.0 if total_yrs <= 3.5 else 0.75
@@ -448,6 +479,8 @@ def _score_single_resume(
         "has_unverified_warnings": bool(sig["unverified_warnings"]),
         "unverified_warnings": sig["unverified_warnings"],
         "available_skill_count": len(all_available_skills),
+        "has_meaningful_evidence": has_meaningful_evidence,
+        "direct_evidence_hits": direct_evidence_hits,
         "eligible_for_recommendation": True,
     }
 
@@ -572,20 +605,33 @@ def run_resume_recommendation(rec: ResumeRecommendation) -> ResumeRecommendation
         )
     alternatives.extend(excluded_alternatives)
 
-    # Reject recommending a resume when fit is clearly below minimum viability.
+    # Reject recommending a resume when explicit mandatory skills have zero overlap, no meaningful role evidence exists, or fit falls below minimum viability.
     mandatory_skills = [s["key"] for s in job_snap.mandatory_skills if s.get("key")]
-    has_zero_mandatory_overlap = (
-        len(mandatory_skills) >= 3
-        and not any(sk in (set(best["matched_skills"]) | cand.skill_keys) for sk in mandatory_skills)
+    overlap_set = set(best["matched_skills"]) | cand.skill_keys
+    has_zero_mandatory_overlap = bool(mandatory_skills) and not any(
+        sk in overlap_set for sk in mandatory_skills
     )
-    if best["fit_score"] < MIN_SUITABLE_FIT_SCORE or (has_zero_mandatory_overlap and best["fit_score"] < 45.0):
+    if (
+        not best["has_meaningful_evidence"]
+        or has_zero_mandatory_overlap
+        or best["fit_score"] < MIN_SUITABLE_FIT_SCORE
+    ):
+        reason_detail = (
+            "Explicit mandatory skills have zero overlap with your resume and verified profile."
+            if has_zero_mandatory_overlap
+            else (
+                "No resume in your library provides relevant evidence matching this role's requirements."
+                if not best["has_meaningful_evidence"]
+                else f"Score fell below the suitability threshold ({MIN_SUITABLE_FIT_SCORE})."
+            )
+        )
         rec.recommended_resume = None
         rec.status = ResumeRecommendation.STATUS_COMPLETED
         rec.outcome = ResumeRecommendation.OUTCOME_NO_SUITABLE
         rec.fit_score = best["fit_score"]
         rec.recommendation_explanation = (
-            f"Best available resume ('{best['title']}') scored {best['fit_score']}/100, which is below the "
-            f"suitability threshold ({MIN_SUITABLE_FIT_SCORE}) for '{job.title}'. Upload or update a more relevant resume before applying."
+            f"Best available resume ('{best['title']}') scored {best['fit_score']}/100 and is not suitable for "
+            f"'{job.title}': {reason_detail}"
         )
         rec.factor_scores = best["factor_scores"]
         rec.strengths = best["strengths"]
