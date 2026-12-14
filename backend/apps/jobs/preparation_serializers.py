@@ -4,8 +4,14 @@ from rest_framework import serializers
 
 from apps.resumes.models import Resume
 
+from .execution_auth import (
+    compute_execution_payload_hash,
+    preparation_requires_sensitive_ack,
+    resolve_destination_connector_info,
+)
 from .models import (
     ApplicationAnswer,
+    ApplicationExecution,
     ApplicationFieldMapping,
     ApplicationPreparation,
     TailoredResume,
@@ -305,6 +311,116 @@ class ApplicationPreparationPatchSerializer(serializers.Serializer):
         return attrs
 
 
+class ApplicationExecutionAuthorizeSerializer(serializers.Serializer):
+    expected_content_hash = serializers.CharField(required=False, allow_blank=True, max_length=64, default="")
+    sensitive_acknowledged = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, attrs):
+        reject_secret_payload(self.initial_data)
+        return attrs
+
+
+class ApplicationExecutionStartSerializer(serializers.Serializer):
+    expected_content_hash = serializers.CharField(required=False, allow_blank=True, max_length=64, default="")
+
+    def validate(self, attrs):
+        reject_secret_payload(self.initial_data)
+        return attrs
+
+
+class ApplicationExecutionSkipSerializer(serializers.Serializer):
+    reason = serializers.CharField(required=False, allow_blank=True, max_length=255, default="")
+
+    def validate(self, attrs):
+        reject_secret_payload(self.initial_data)
+        return attrs
+
+
+class ApplicationExecutionResolveSerializer(serializers.Serializer):
+    action = serializers.ChoiceField(
+        choices=["check_destination", "confirm_submitted", "allow_retry", "mark_skipped"]
+    )
+    confirmation_reference = serializers.CharField(required=False, allow_blank=True, max_length=120, default="")
+    notes = serializers.CharField(required=False, allow_blank=True, max_length=255, default="")
+
+    def validate(self, attrs):
+        reject_secret_payload(self.initial_data)
+        return attrs
+
+
+def build_execution_preview_payload(prep: ApplicationPreparation, execution: ApplicationExecution | None = None) -> dict[str, Any]:
+    dest = resolve_destination_connector_info(prep.canonical_job)
+    live_hash = compute_execution_payload_hash(prep)
+    requires_sens = preparation_requires_sensitive_ack(prep)
+    if execution is None:
+        return {
+            "exists": False,
+            "id": None,
+            "preparation_id": str(prep.id),
+            "canonical_job_id": str(prep.canonical_job_id),
+            "status": ApplicationExecution.STATUS_AWAITING_AUTHORIZATION,
+            "destination_connector": dest["connector"],
+            "destination_support": dest["support_level"],
+            "destination_reason": dest["reason"],
+            "target_url": dest["target_url"],
+            "prepared_payload_hash": live_hash,
+            "current_payload_hash": live_hash,
+            "authorized_payload_hash": "",
+            "is_authorized": False,
+            "authorization_valid": False,
+            "authorized_at": None,
+            "sensitive_acknowledged": False,
+            "requires_sensitive_ack": requires_sens,
+            "execution_attempt_count": 0,
+            "retry_blocked": False,
+            "intervention_reason": "",
+            "intervention_details": {},
+            "failure_category": "",
+            "failure_message": "",
+            "submission_evidence": {},
+            "confirmation_reference": "",
+            "executed_at": None,
+            "expires_at": None,
+            "updated_at": None,
+        }
+
+    auth_valid = bool(
+        execution.is_authorized
+        and execution.authorized_payload_hash
+        and execution.authorized_payload_hash == live_hash
+    )
+    return {
+        "exists": True,
+        "id": str(execution.id),
+        "preparation_id": str(prep.id),
+        "canonical_job_id": str(prep.canonical_job_id),
+        "status": execution.status,
+        "destination_connector": execution.destination_connector or dest["connector"],
+        "destination_support": execution.destination_support or dest["support_level"],
+        "destination_reason": dest["reason"],
+        "target_url": execution.target_url or dest["target_url"],
+        "prepared_payload_hash": execution.prepared_payload_hash,
+        "current_payload_hash": live_hash,
+        "authorized_payload_hash": execution.authorized_payload_hash,
+        "is_authorized": bool(execution.is_authorized),
+        "authorization_valid": auth_valid,
+        "authorized_at": execution.authorized_at.isoformat() if execution.authorized_at else None,
+        "sensitive_acknowledged": bool(execution.sensitive_acknowledged),
+        "requires_sensitive_ack": requires_sens,
+        "execution_attempt_count": execution.execution_attempt_count,
+        "retry_blocked": bool(execution.retry_blocked),
+        "intervention_reason": execution.intervention_reason,
+        "intervention_details": execution.intervention_details,
+        "failure_category": execution.failure_category,
+        "failure_message": execution.failure_message,
+        "submission_evidence": execution.submission_evidence,
+        "confirmation_reference": execution.confirmation_reference,
+        "executed_at": execution.executed_at.isoformat() if execution.executed_at else None,
+        "expires_at": execution.expires_at.isoformat() if execution.expires_at else None,
+        "updated_at": execution.updated_at.isoformat() if execution.updated_at else None,
+    }
+
+
 class ApplicationPreparationDetailSerializer(serializers.ModelSerializer):
     job_detail = CanonicalJobDetailSerializer(source="canonical_job", read_only=True)
     evaluation_detail = JobEvaluationDetailSerializer(source="evaluation", read_only=True)
@@ -315,6 +431,7 @@ class ApplicationPreparationDetailSerializer(serializers.ModelSerializer):
     available_resumes = serializers.SerializerMethodField()
     field_mappings = ApplicationFieldMappingSerializer(many=True, read_only=True)
     answers = ApplicationAnswerSerializer(many=True, read_only=True)
+    execution_preview = serializers.SerializerMethodField()
     is_stale = serializers.SerializerMethodField()
     effective_status = serializers.SerializerMethodField()
     stale_reasons = serializers.SerializerMethodField()
@@ -351,8 +468,17 @@ class ApplicationPreparationDetailSerializer(serializers.ModelSerializer):
             "available_resumes",
             "field_mappings",
             "answers",
+            "execution_preview",
         )
         read_only_fields = fields
+
+    def get_execution_preview(self, obj: ApplicationPreparation) -> dict[str, Any]:
+        from django.utils import timezone
+
+        ex = getattr(obj, "execution", None)
+        if ex is not None and ex.expires_at is not None and ex.expires_at <= timezone.now():
+            ex = None
+        return build_execution_preview_payload(obj, ex)
 
     def get_selected_resume_title(self, obj: ApplicationPreparation) -> str | None:
         return obj.selected_resume.title if obj.selected_resume else None

@@ -72,7 +72,7 @@ Endpoints and pages available:
 - `http://127.0.0.1:8000/login/`, `/register/`, `/verify-email/`, `/reset-password/` (Auth)
 - `http://127.0.0.1:8000/profile/` (Candidate Profile)
 - `http://127.0.0.1:8000/resumes/` (Resume Library & Resume Intelligence)
-- `http://127.0.0.1:8000/jobs/discover/` (Job Discovery, Eligibility, Suitability & Priority — see [DISCOVERY_AND_CONNECTORS.md](DISCOVERY_AND_CONNECTORS.md) and [EVALUATION_AND_SCORING.md](EVALUATION_AND_SCORING.md))
+- `http://127.0.0.1:8000/jobs/discover/` (Job Discovery, Eligibility, Suitability & Priority — see [DISCOVERY_AND_CONNECTORS.md](DISCOVERY_AND_CONNECTORS.md), [EVALUATION_AND_SCORING.md](EVALUATION_AND_SCORING.md), [APPLICATION_PREPARATION.md](APPLICATION_PREPARATION.md), and [APPLICATION_EXECUTION.md](APPLICATION_EXECUTION.md))
 - `http://127.0.0.1:8000/jobs/analyze/` (Job Description Analysis)
 - `http://127.0.0.1:8000/preferences/` (Job Preferences)
 - `http://127.0.0.1:8000/portals/` (Portal Connections)
@@ -96,7 +96,7 @@ Start a Celery worker from the repository root (with `.venv` activated):
 celery --workdir backend -A config worker -l info
 ```
 
-For scheduled job discovery (`CELERY_BEAT_SCHEDULE`), also run Celery Beat in a second terminal:
+For scheduled job discovery and hourly temporary execution cleanup (`CELERY_BEAT_SCHEDULE`), also run Celery Beat in a second terminal:
 
 ```bash
 celery --workdir backend -A config beat -l info
@@ -120,4 +120,5 @@ source browser_worker/.venv/bin/activate
 pip install -r browser_worker/requirements.txt
 playwright install chromium
 python browser_worker/verify_setup.py
+python browser_worker/tests_worker.py
 ```

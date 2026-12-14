@@ -906,6 +906,8 @@ legend {
   font-weight: 550;
   color: var(--text-primary);
   margin-top: 0.15rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .plain-list {

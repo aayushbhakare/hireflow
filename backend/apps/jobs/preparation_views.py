@@ -20,8 +20,19 @@ from .application_answers import (
 )
 from .application_mapping import build_application_field_mappings
 from .evaluation_evidence import build_candidate_evidence_snapshot, build_job_evidence_snapshot
+from .execution import (
+    resolve_uncertain_execution,
+    skip_application_execution,
+    start_application_execution,
+)
+from .execution_auth import (
+    ExecutionPreconditionError,
+    authorize_preparation_execution,
+    cleanup_expired_application_executions,
+)
 from .models import (
     ApplicationAnswer,
+    ApplicationExecution,
     ApplicationFieldMapping,
     ApplicationPreparation,
     CanonicalJob,
@@ -34,6 +45,10 @@ from .preparation import (
 )
 from .preparation_serializers import (
     ApplicationAnswerSerializer,
+    ApplicationExecutionAuthorizeSerializer,
+    ApplicationExecutionResolveSerializer,
+    ApplicationExecutionSkipSerializer,
+    ApplicationExecutionStartSerializer,
     ApplicationPreparationDetailSerializer,
     ApplicationPreparationPatchSerializer,
     PrepareApplicationRequestSerializer,
@@ -44,6 +59,7 @@ from .preparation_serializers import (
     TailoredResumeRejectSerializer,
     TailoredResumeSerializer,
     TailoredResumeUpdateSerializer,
+    build_execution_preview_payload,
 )
 from .resume_recommendation import safe_request_resume_recommendation
 from .resume_tailoring import (
@@ -56,6 +72,7 @@ from .resume_tailoring import (
     update_tailored_resume_proposal,
 )
 from .tasks import (
+    enqueue_application_execution,
     enqueue_application_preparation,
     enqueue_regenerate_answer,
     enqueue_resume_recommendation,
@@ -74,6 +91,7 @@ def _preparation_detail_queryset():
         "tailored_resume",
         "tailored_resume__source_resume",
         "portal_connection",
+        "execution",
     ).prefetch_related("field_mappings", "answers")
 
 
@@ -602,3 +620,123 @@ class ApplicationAnswerRegenerateView(APIView):
 
         enqueue_regenerate_answer(str(ans.id), use_ai=serializer.validated_data.get("use_ai", True))
         return Response(ApplicationAnswerSerializer(ans).data, status=status.HTTP_202_ACCEPTED)
+
+
+def _get_user_prep_for_execution(user, preparation_id):
+    return get_object_or_404(
+        _preparation_detail_queryset(),
+        pk=preparation_id,
+        user=user,
+    )
+
+
+def _execution_error_response(exc: ExecutionPreconditionError) -> Response:
+    payload: dict = {"detail": str(exc), "code": exc.code}
+    if exc.details:
+        payload["details"] = exc.details
+    return Response(payload, status=exc.http_status)
+
+
+class ApplicationExecutionDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, preparation_id):
+        cleanup_expired_application_executions(user=request.user)
+        prep = _get_user_prep_for_execution(request.user, preparation_id)
+        ex = ApplicationExecution.objects.filter(preparation=prep, user=request.user).first()
+        return Response(build_execution_preview_payload(prep, ex))
+
+    def delete(self, request, preparation_id):
+        prep = _get_user_prep_for_execution(request.user, preparation_id)
+        with transaction.atomic():
+            ex = (
+                ApplicationExecution.objects.select_for_update(of=("self",))
+                .filter(preparation=prep, user=request.user)
+                .first()
+            )
+            if ex is not None:
+                if ex.status in {ApplicationExecution.STATUS_QUEUED, ApplicationExecution.STATUS_EXECUTING}:
+                    return Response(
+                        {"detail": "Cannot clear temporary result while execution is in progress."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if ex.retry_blocked or ex.status == ApplicationExecution.STATUS_UNCERTAIN:
+                    return Response(
+                        {"detail": "Resolve the uncertain submission outcome explicitly before clearing."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                ex.delete()
+        return Response(build_execution_preview_payload(prep, None))
+
+
+class ApplicationExecutionAuthorizeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, preparation_id):
+        prep = _get_user_prep_for_execution(request.user, preparation_id)
+        serializer = ApplicationExecutionAuthorizeSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        try:
+            ex = authorize_preparation_execution(
+                prep,
+                expected_content_hash=serializer.validated_data.get("expected_content_hash", ""),
+                sensitive_acknowledged=serializer.validated_data.get("sensitive_acknowledged", False),
+            )
+        except ExecutionPreconditionError as exc:
+            return _execution_error_response(exc)
+        return Response(build_execution_preview_payload(prep, ex), status=status.HTTP_200_OK)
+
+
+class ApplicationExecutionStartView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, preparation_id):
+        prep = _get_user_prep_for_execution(request.user, preparation_id)
+        serializer = ApplicationExecutionStartSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        try:
+            ex = start_application_execution(
+                prep,
+                expected_content_hash=serializer.validated_data.get("expected_content_hash", ""),
+            )
+        except ExecutionPreconditionError as exc:
+            return _execution_error_response(exc)
+        enqueue_application_execution(str(ex.id))
+        return Response(build_execution_preview_payload(prep, ex), status=status.HTTP_202_ACCEPTED)
+
+
+class ApplicationExecutionSkipView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, preparation_id):
+        prep = _get_user_prep_for_execution(request.user, preparation_id)
+        serializer = ApplicationExecutionSkipSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        try:
+            ex = skip_application_execution(
+                prep,
+                reason=serializer.validated_data.get("reason", ""),
+            )
+        except ExecutionPreconditionError as exc:
+            return _execution_error_response(exc)
+        return Response(build_execution_preview_payload(prep, ex), status=status.HTTP_200_OK)
+
+
+class ApplicationExecutionResolveUncertainView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, preparation_id):
+        prep = _get_user_prep_for_execution(request.user, preparation_id)
+        ex = get_object_or_404(ApplicationExecution, preparation=prep, user=request.user)
+        serializer = ApplicationExecutionResolveSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        try:
+            updated = resolve_uncertain_execution(
+                ex,
+                action=serializer.validated_data["action"],
+                confirmation_reference=serializer.validated_data.get("confirmation_reference", ""),
+                notes=serializer.validated_data.get("notes", ""),
+            )
+        except ExecutionPreconditionError as exc:
+            return _execution_error_response(exc)
+        return Response(build_execution_preview_payload(prep, updated), status=status.HTTP_200_OK)

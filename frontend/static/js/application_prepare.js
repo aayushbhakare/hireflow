@@ -27,20 +27,21 @@
     prep: null,
     rec: null,
     tailoredVersions: [],
+    execution: null,
     pollTimer: null,
   };
 
   function statusBadgeClass(statusVal) {
-    if (["ready", "completed", "approved", "verified", "user_confirmed", "recommended", "match"].includes(statusVal)) {
+    if (["ready", "completed", "approved", "verified", "user_confirmed", "recommended", "match", "confirmed", "supported"].includes(statusVal)) {
       return "badge--completed";
     }
-    if (["blocked", "failed", "rejected", "conflicting", "mismatch", "no_suitable_resume"].includes(statusVal)) {
+    if (["blocked", "failed", "rejected", "conflicting", "mismatch", "no_suitable_resume", "unsupported"].includes(statusVal)) {
       return "badge--failed";
     }
-    if (["processing", "pending", "not_started", "needs_approval", "drafted", "proposed"].includes(statusVal)) {
+    if (["processing", "pending", "not_started", "needs_approval", "drafted", "proposed", "queued", "executing", "awaiting_authorization", "assisted"].includes(statusVal)) {
       return "badge--processing";
     }
-    if (["not_applicable"].includes(statusVal)) {
+    if (["not_applicable", "skipped"].includes(statusVal)) {
       return "badge--informational";
     }
     return "badge--unknown";
@@ -61,7 +62,8 @@
     const pBusy = state.prep && ["not_started", "processing"].includes(state.prep.effective_status);
     const rBusy = state.rec && ["pending", "processing"].includes(state.rec.effective_status);
     const tBusy = state.tailoredVersions.some((t) => ["pending", "processing"].includes(t.status));
-    return Boolean(pBusy || rBusy || tBusy);
+    const eBusy = state.execution && ["queued", "executing"].includes(state.execution.status);
+    return Boolean(pBusy || rBusy || tBusy || eBusy);
   }
 
   function syncPolling() {
@@ -811,6 +813,339 @@
     });
   }
 
+  function renderExecutionSection() {
+    const badgeWrap = document.getElementById("execution-status-badge");
+    const container = document.getElementById("execution-container");
+    if (!badgeWrap || !container) return;
+    badgeWrap.textContent = "";
+    container.textContent = "";
+
+    const prep = state.prep;
+    const ex = state.execution;
+    if (!prep || !ex) {
+      container.appendChild(
+        el("div", {
+          className: "empty-state",
+          textContent: "Prepare the application package first to inspect destination support and authorization controls.",
+        })
+      );
+      return;
+    }
+
+    const displayStatus = ex.status || "awaiting_authorization";
+    badgeWrap.appendChild(el("span", { className: `badge ${statusBadgeClass(displayStatus)}`, textContent: labelize(displayStatus) }));
+    badgeWrap.appendChild(el("span", { className: `badge ${statusBadgeClass(ex.destination_support)}`, textContent: `${labelize(ex.destination_connector)} · ${labelize(ex.destination_support)}` }));
+
+    const isReady = prep.effective_status === "ready";
+    const metaGrid = el("div", { className: "meta-kv" }, [
+      el("div", { className: "meta-kv-item" }, [
+        el("span", { className: "meta-kv-label", textContent: "Destination & Support" }),
+        el("span", { className: "meta-kv-value", textContent: `${labelize(ex.destination_connector)} (${labelize(ex.destination_support)})` }),
+      ]),
+      el("div", { className: "meta-kv-item" }, [
+        el("span", { className: "meta-kv-label", textContent: "Reviewed Content Hash" }),
+        el("span", { className: "meta-kv-value", textContent: ex.current_payload_hash ? ex.current_payload_hash.slice(0, 16) + "..." : "N/A" }),
+      ]),
+      el("div", { className: "meta-kv-item" }, [
+        el("span", { className: "meta-kv-label", textContent: "Authorization State" }),
+        el("span", {
+          className: `badge ${ex.authorization_valid ? "badge--completed" : "badge--unknown"}`,
+          textContent: ex.authorization_valid
+            ? "Valid exact-hash authorization"
+            : ex.is_authorized
+              ? "Invalidated — content changed"
+              : "Not yet authorized",
+        }),
+      ]),
+      el("div", { className: "meta-kv-item" }, [
+        el("span", { className: "meta-kv-label", textContent: "Target URL" }),
+        ex.target_url
+          ? el("a", {
+              className: "meta-kv-value",
+              href: ex.target_url,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              textContent: ex.target_url,
+            })
+          : el("span", { className: "meta-kv-value", textContent: "Missing destination URL" }),
+      ]),
+    ]);
+    container.appendChild(metaGrid);
+
+    if (ex.destination_reason) {
+      container.appendChild(
+        el("div", {
+          className: `banner ${ex.destination_support === "unsupported" ? "banner--warning" : "banner--info"}`,
+          style: "margin-top: 0.75rem;",
+          textContent: ex.destination_reason,
+        })
+      );
+    }
+
+    if (ex.status === "uncertain" || ex.retry_blocked) {
+      const msg = (ex.intervention_details && ex.intervention_details.message) || ex.failure_message || "Submission outcome is uncertain. Inspect destination before retrying.";
+      container.appendChild(
+        el("div", { className: "banner banner--warning", style: "margin-top: 0.75rem;" }, [
+          el("strong", { textContent: "Uncertain submission — blind retries blocked: " }),
+          document.createTextNode(msg),
+        ])
+      );
+    } else if (ex.status === "pending_approval" && (ex.intervention_reason || ex.failure_message)) {
+      const iMsg = (ex.intervention_details && ex.intervention_details.message) || ex.failure_message;
+      const missingList = (ex.intervention_details && ex.intervention_details.missing_fields) || [];
+      const extra = missingList.length ? ` Missing fields: ${missingList.join(", ")}.` : "";
+      container.appendChild(
+        el("div", { className: "banner banner--warning", style: "margin-top: 0.75rem;" }, [
+          el("strong", { textContent: `Intervention required (${labelize(ex.intervention_reason)}): ` }),
+          document.createTextNode(`${iMsg}${extra}`),
+        ])
+      );
+    } else if (ex.status === "failed" && ex.failure_message) {
+      container.appendChild(
+        el("div", { className: "banner banner--error", style: "margin-top: 0.75rem;", textContent: ex.failure_message })
+      );
+    } else if (ex.status === "confirmed") {
+      const refSuffix = ex.confirmation_reference ? ` Reference: ${ex.confirmation_reference}.` : "";
+      container.appendChild(
+        el("div", {
+          className: "banner banner--success",
+          style: "margin-top: 0.75rem;",
+          textContent: `Submission verified by destination signals.${refSuffix}`,
+        })
+      );
+    } else if (ex.status === "skipped") {
+      container.appendChild(
+        el("div", {
+          className: "banner banner--info",
+          style: "margin-top: 0.75rem;",
+          textContent: ex.failure_message || "Application skipped in the current session.",
+        })
+      );
+    }
+
+    const busy = ["queued", "executing"].includes(ex.status);
+    if (busy) {
+      container.appendChild(
+        el("div", {
+          className: "banner banner--info",
+          style: "margin-top: 0.75rem;",
+          textContent: "Executing authorized submission in background browser worker...",
+        })
+      );
+    }
+
+    let sensAckBox = null;
+    if (ex.requires_sensitive_ack && !["confirmed", "uncertain", "queued", "executing"].includes(ex.status)) {
+      sensAckBox = el("input", { type: "checkbox", id: "exec-sensitive-ack-checkbox" });
+      if (ex.sensitive_acknowledged && ex.authorization_valid) sensAckBox.checked = true;
+      container.appendChild(
+        el("label", { className: "checkbox-row", style: "margin-top: 0.75rem;" }, [
+          sensAckBox,
+          "I explicitly confirm the reviewed sensitive/legal declarations and authorize submission of this exact package.",
+        ])
+      );
+    }
+
+    const actionRow = el("div", { className: "action-row", style: "margin-top: 0.85rem;" });
+
+    if (!["confirmed", "uncertain", "queued", "executing"].includes(ex.status)) {
+      actionRow.appendChild(
+        el("button", {
+          type: "button",
+          id: "exec-authorize-btn",
+          className: "btn btn-secondary btn-sm",
+          disabled: !isReady ? "disabled" : null,
+          textContent: ex.authorization_valid ? "Re-Authorize Exact Package" : "Authorize Exact Package",
+          onClick: async () => {
+            clearBanner(banner);
+            try {
+              const res = await apiFetch(`/api/application-preparations/${prep.id}/execution/authorize/`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  expected_content_hash: ex.current_payload_hash,
+                  sensitive_acknowledged: sensAckBox ? sensAckBox.checked : true,
+                }),
+              });
+              state.execution = res;
+              showBanner(banner, "Exact application content authorized.", "success");
+              renderExecutionSection();
+              syncPolling();
+            } catch (err) {
+              showBanner(banner, err.message, "error");
+            }
+          },
+        })
+      );
+
+      actionRow.appendChild(
+        el("button", {
+          type: "button",
+          id: "exec-start-btn",
+          className: "btn btn-primary btn-sm",
+          disabled: !(isReady && ex.authorization_valid) ? "disabled" : null,
+          textContent: "Start Submission",
+          onClick: async () => {
+            clearBanner(banner);
+            try {
+              const res = await apiFetch(`/api/application-preparations/${prep.id}/execution/start/`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ expected_content_hash: ex.current_payload_hash }),
+              });
+              state.execution = res;
+              showBanner(banner, "Authorized submission queued in browser worker.", "info");
+              renderExecutionSection();
+              syncPolling();
+              await waitForSettled();
+            } catch (err) {
+              showBanner(banner, err.message, "error");
+              await loadAll({ quiet: true });
+            }
+          },
+        })
+      );
+
+      actionRow.appendChild(
+        el("button", {
+          type: "button",
+          id: "exec-skip-btn",
+          className: "btn btn-secondary btn-sm",
+          textContent: "Skip Application",
+          onClick: async () => {
+            clearBanner(banner);
+            try {
+              const res = await apiFetch(`/api/application-preparations/${prep.id}/execution/skip/`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ reason: "Skipped from application preparation review." }),
+              });
+              state.execution = res;
+              showBanner(banner, "Application marked as skipped for this session.", "info");
+              renderExecutionSection();
+            } catch (err) {
+              showBanner(banner, err.message, "error");
+            }
+          },
+        })
+      );
+    }
+
+    if (ex.status === "uncertain") {
+      actionRow.appendChild(
+        el("button", {
+          type: "button",
+          id: "exec-check-uncertain-btn",
+          className: "btn btn-secondary btn-sm",
+          textContent: "Inspect Destination (Read-Only)",
+          onClick: async () => {
+            clearBanner(banner);
+            try {
+              const res = await apiFetch(`/api/application-preparations/${prep.id}/execution/resolve-uncertain/`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "check_destination" }),
+              });
+              state.execution = res;
+              showBanner(banner, "Read-only destination check finished.", "info");
+              renderExecutionSection();
+            } catch (err) {
+              showBanner(banner, err.message, "error");
+            }
+          },
+        })
+      );
+      actionRow.appendChild(
+        el("button", {
+          type: "button",
+          id: "exec-confirm-uncertain-btn",
+          className: "btn btn-primary btn-sm",
+          textContent: "Confirm Submitted Externally",
+          onClick: async () => {
+            clearBanner(banner);
+            try {
+              const res = await apiFetch(`/api/application-preparations/${prep.id}/execution/resolve-uncertain/`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "confirm_submitted", notes: "Verified manually via portal/inbox." }),
+              });
+              state.execution = res;
+              showBanner(banner, "Submission outcome confirmed.", "success");
+              renderExecutionSection();
+            } catch (err) {
+              showBanner(banner, err.message, "error");
+            }
+          },
+        })
+      );
+      actionRow.appendChild(
+        el("button", {
+          type: "button",
+          id: "exec-unlock-retry-btn",
+          className: "btn btn-secondary btn-sm",
+          textContent: "No Application Sent — Allow Fresh Retry",
+          onClick: async () => {
+            clearBanner(banner);
+            try {
+              const res = await apiFetch(`/api/application-preparations/${prep.id}/execution/resolve-uncertain/`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "allow_retry", notes: "Verified no prior submission exists." }),
+              });
+              state.execution = res;
+              showBanner(banner, "Uncertain lock cleared; fresh authorization required before retry.", "info");
+              renderExecutionSection();
+            } catch (err) {
+              showBanner(banner, err.message, "error");
+            }
+          },
+        })
+      );
+    }
+
+    if (ex.exists && !["queued", "executing", "uncertain"].includes(ex.status)) {
+      actionRow.appendChild(
+        el("button", {
+          type: "button",
+          id: "exec-clear-btn",
+          className: "btn btn-secondary btn-sm",
+          textContent: "Clear Temporary Result",
+          onClick: async () => {
+            clearBanner(banner);
+            try {
+              const res = await apiFetch(`/api/application-preparations/${prep.id}/execution/`, {
+                method: "DELETE",
+              });
+              state.execution = res;
+              showBanner(banner, "Temporary execution result cleared.", "info");
+              renderExecutionSection();
+            } catch (err) {
+              showBanner(banner, err.message, "error");
+            }
+          },
+        })
+      );
+    }
+
+    container.appendChild(actionRow);
+
+    if (ex.submission_evidence && Object.keys(ex.submission_evidence).length) {
+      const ev = ex.submission_evidence;
+      const evBox = el("div", { className: "detail-box", style: "margin-top: 0.9rem;" }, [
+        el("h3", { textContent: "Temporary Submission Evidence" }),
+        el("div", { className: "muted", textContent: `Verification signals: ${(ev.matched_signals || []).join(", ") || "None recorded"}` }),
+        ev.redacted_snippet ? el("div", { className: "muted", textContent: `Page excerpt: ${ev.redacted_snippet}` }) : null,
+        el("div", {
+          className: "muted",
+          textContent: ex.expires_at
+            ? `Temporary session result — auto-expires ${new Date(ex.expires_at).toLocaleString()} (no permanent application history kept).`
+            : "Temporary session state only; no application history or hiring progress is stored.",
+        }),
+      ]);
+      container.appendChild(evBox);
+    }
+  }
+
   function renderAll() {
     renderTopStats();
     renderReadiness();
@@ -819,6 +1154,7 @@
     renderTailoredSection();
     renderFields();
     renderAnswers();
+    renderExecutionSection();
     syncPolling();
   }
 
@@ -840,6 +1176,7 @@
         apiFetch(`/api/jobs/discovered/${jobId}/`),
       ]);
       state.prep = prep;
+      state.execution = prep && prep.execution_preview ? prep.execution_preview : null;
       if (!prep && job) {
         document.getElementById("prep-job-title").textContent = `${job.title} — Preparation`;
         document.getElementById("prep-job-subtitle").textContent = `${job.company_name || "Company unknown"} · ${job.location || "Location unspecified"}`;

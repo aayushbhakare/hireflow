@@ -34,7 +34,7 @@
       <div class="stat-card">
         <span class="stat-label">Preparation Status</span>
         <span id="stat-prep-status" class="stat-value">Not started</span>
-        <span id="stat-prep-meta" class="stat-meta">No submission actions live here</span>
+        <span id="stat-prep-meta" class="stat-meta">Must be Ready before execution</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">Recommended Resume</span>
@@ -147,12 +147,21 @@
       </form>
     </section>
 
-    <div class="banner banner--info">
-      HireFlow stops at application preparation in this phase. External application submission is intentionally excluded until reviewed user-guided execution is enabled later.
-    </div>
+    <section class="panel" id="execution-panel">
+      <div class="section-header">
+        <div>
+          <h2>Application Authorization &amp; Submission Execution</h2>
+          <p class="muted">Authorization is bound to the exact reviewed content hash. Changes to resume, fields, or answers invalidate approval. Execution results remain temporary and never create application history or hiring status logs.</p>
+        </div>
+        <div id="execution-status-badge" class="badge-row"></div>
+      </div>
+      <div id="execution-container">
+        <div class="empty-state">Prepare and verify the application package until status is Ready before authorizing submission.</div>
+      </div>
+    </section>
   </section>
 {% endblock %}
 
 {% block scripts %}
-  <script src="{% static 'js/application_prepare.js' %}?v=12"></script>
+  <script src="{% static 'js/application_prepare.js' %}?v=13"></script>
 {% endblock %}
