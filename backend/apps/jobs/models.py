@@ -889,3 +889,101 @@ class ApplicationAnswer(models.Model):
 
     def __str__(self) -> str:
         return f"Answer {self.question_key} ({self.status})"
+
+
+class ApplicationExecution(models.Model):
+    """Temporary, self-expiring execution and verification state for one prepared application.
+
+    Intentionally does NOT record long-term application history or post-submission hiring stages.
+    """
+
+    STATUS_AWAITING_AUTHORIZATION = "awaiting_authorization"
+    STATUS_PENDING_APPROVAL = "pending_approval"
+    STATUS_QUEUED = "queued"
+    STATUS_EXECUTING = "executing"
+    STATUS_CONFIRMED = "confirmed"
+    STATUS_FAILED = "failed"
+    STATUS_UNCERTAIN = "uncertain"
+    STATUS_SKIPPED = "skipped"
+
+    STATUS_CHOICES = [
+        (STATUS_AWAITING_AUTHORIZATION, "Awaiting authorization"),
+        (STATUS_PENDING_APPROVAL, "Pending approval / intervention"),
+        (STATUS_QUEUED, "Queued"),
+        (STATUS_EXECUTING, "Executing"),
+        (STATUS_CONFIRMED, "Confirmed"),
+        (STATUS_FAILED, "Failed"),
+        (STATUS_UNCERTAIN, "Uncertain"),
+        (STATUS_SKIPPED, "Skipped"),
+    ]
+
+    SUPPORT_SUPPORTED = "supported"
+    SUPPORT_ASSISTED = "assisted"
+    SUPPORT_UNSUPPORTED = "unsupported"
+    SUPPORT_CHOICES = [
+        (SUPPORT_SUPPORTED, "Supported"),
+        (SUPPORT_ASSISTED, "Assisted / conditional"),
+        (SUPPORT_UNSUPPORTED, "Unsupported"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="application_executions",
+    )
+    preparation = models.OneToOneField(
+        ApplicationPreparation,
+        on_delete=models.CASCADE,
+        related_name="execution",
+    )
+    canonical_job = models.ForeignKey(
+        CanonicalJob,
+        on_delete=models.CASCADE,
+        related_name="application_executions",
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=STATUS_CHOICES,
+        default=STATUS_AWAITING_AUTHORIZATION,
+    )
+    destination_connector = models.CharField(max_length=32, blank=True)
+    destination_support = models.CharField(
+        max_length=24,
+        choices=SUPPORT_CHOICES,
+        default=SUPPORT_UNSUPPORTED,
+    )
+    target_url = models.URLField(max_length=500, blank=True)
+
+    prepared_payload_hash = models.CharField(max_length=64, blank=True)
+    authorized_payload_hash = models.CharField(max_length=64, blank=True)
+    is_authorized = models.BooleanField(default=False)
+    authorized_at = models.DateTimeField(null=True, blank=True)
+    sensitive_acknowledged = models.BooleanField(default=False)
+
+    execution_attempt_count = models.PositiveIntegerField(default=0)
+    last_attempt_hash = models.CharField(max_length=64, blank=True)
+    retry_blocked = models.BooleanField(default=False)
+
+    intervention_reason = models.CharField(max_length=64, blank=True)
+    intervention_details = models.JSONField(default=dict, blank=True)
+    failure_category = models.CharField(max_length=64, blank=True)
+    failure_message = models.CharField(max_length=255, blank=True)
+
+    # Sanitized temporary confirmation signals only; never stores raw cookies, passwords, or HTML dumps.
+    submission_evidence = models.JSONField(default=dict, blank=True)
+    confirmation_reference = models.CharField(max_length=120, blank=True)
+
+    executed_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["user", "status"], name="aexec_user_status_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"ApplicationExecution {self.canonical_job_id} ({self.status})"

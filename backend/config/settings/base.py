@@ -161,7 +161,16 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.jobs.tasks.dispatch_due_discovery_schedules_task",
         "schedule": 900.0,
     },
+    "cleanup-expired-application-executions": {
+        "task": "apps.jobs.tasks.cleanup_expired_executions_task",
+        "schedule": 3600.0,
+    },
 }
+
+EXECUTION_RESULT_TTL_SECONDS = int(os.environ.get("EXECUTION_RESULT_TTL_SECONDS") or "86400")
+BROWSER_WORKER_PYTHON = os.environ.get("BROWSER_WORKER_PYTHON", "").strip() or str(
+    PROJECT_ROOT / "browser_worker" / ".venv" / "bin" / "python"
+)
 
 LOG_LEVEL = (os.environ.get("DJANGO_LOG_LEVEL") or "INFO").strip().upper()
 LOG_FORMAT = (os.environ.get("DJANGO_LOG_FORMAT") or "text").strip().lower()
