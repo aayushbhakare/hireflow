@@ -183,6 +183,40 @@
             <option value="missing">Missing</option>
           </select>
         </label>
+        <label>
+          Eligibility
+          <select name="eligibility">
+            <option value="">All</option>
+            <option value="eligible">Eligible</option>
+            <option value="ineligible">Ineligible</option>
+            <option value="unknown">Unknown</option>
+          </select>
+        </label>
+        <label>
+          Priority
+          <select name="priority">
+            <option value="">All</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+            <option value="not_actionable">Not actionable</option>
+          </select>
+        </label>
+        <label>
+          Min Suitability (%)
+          <input type="number" name="min_score" min="0" max="100" step="1" placeholder="e.g. 60">
+        </label>
+        <label>
+          Evaluation status
+          <select name="evaluation_status">
+            <option value="">All</option>
+            <option value="completed">Completed</option>
+            <option value="pending">Pending</option>
+            <option value="processing">Processing</option>
+            <option value="failed">Failed</option>
+            <option value="stale">Stale</option>
+          </select>
+        </label>
         <div class="action-row" style="align-items: flex-end;">
           <button type="submit" class="btn btn-primary btn-sm">Apply Filters</button>
           <button id="clear-filters-btn" type="button" class="btn btn-secondary btn-sm">Clear</button>
@@ -214,5 +248,5 @@
 {% endblock %}
 
 {% block scripts %}
-  <script src="{% static 'js/jobs_discover.js' %}?v=7"></script>
+  <script src="{% static 'js/jobs_discover.js' %}?v=8"></script>
 {% endblock %}

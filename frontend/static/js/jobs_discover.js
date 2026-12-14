@@ -8,6 +8,7 @@
     schedule: null,
     page: 1,
     pollTimer: null,
+    evalPollTimer: null,
   };
 
   const banner = document.getElementById("status-banner");
@@ -56,6 +57,269 @@
     if (state.pollTimer !== null) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
+    }
+  }
+
+  function stopEvalPolling() {
+    if (state.evalPollTimer !== null) {
+      clearInterval(state.evalPollTimer);
+      state.evalPollTimer = null;
+    }
+  }
+
+  function updateEvaluationPolling(jobs) {
+    const active = jobs.some((j) => j.evaluation_summary && ["pending", "processing"].includes(j.evaluation_summary.effective_status));
+    if (active && state.evalPollTimer === null) {
+      state.evalPollTimer = setInterval(() => loadJobs({ quiet: true }), 2500);
+    } else if (!active) {
+      stopEvalPolling();
+    }
+  }
+
+  function eligibilityBadgeClass(val) {
+    if (val === "eligible") return "badge--completed";
+    if (val === "ineligible") return "badge--failed";
+    return "badge--unknown";
+  }
+
+  function priorityBadgeClass(val) {
+    if (val === "high") return "badge--completed";
+    if (val === "medium") return "badge--preferred";
+    if (val === "low") return "badge--informational";
+    return "badge--unknown";
+  }
+
+  function factorStatusBadgeClass(val) {
+    if (val === "matched" || val === "met") return "badge--completed";
+    if (val === "partial") return "badge--processing";
+    if (val === "unmatched" || val === "not_met") return "badge--failed";
+    return "badge--unknown";
+  }
+
+  async function triggerEvaluation(jobId, { refresh = false, retry = false } = {}) {
+    clearBanner(banner);
+    try {
+      const endpoint = retry ? `/api/jobs/${jobId}/evaluation/retry/` : `/api/jobs/${jobId}/evaluate/`;
+      const options = retry
+        ? { method: "POST" }
+        : {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ refresh }),
+          };
+      const res = await apiFetch(endpoint, options);
+      showBanner(
+        banner,
+        res.reused ? "Reused existing up-to-date job evaluation." : "Job evaluation queued.",
+        res.reused ? "success" : "info"
+      );
+      await loadJobs({ quiet: true });
+      return res;
+    } catch (err) {
+      showBanner(banner, err.message, "error");
+      return null;
+    }
+  }
+
+  async function openEvaluationModal(jobId, jobTitleHint = "") {
+    clearBanner(banner);
+    try {
+      const detail = await apiFetch(`/api/jobs/${jobId}/evaluation/`);
+      const dialog = document.querySelector("#hf-modal .hf-modal-dialog");
+      if (dialog) dialog.classList.add("is-wide");
+
+      openCustomModal({
+        title: `Evaluation — ${detail.job_title || jobTitleHint}${detail.company_name ? ` (${detail.company_name})` : ""}`,
+        renderBody: (body, close) => {
+          if (detail.effective_status === "failed") {
+            body.appendChild(
+              el("div", {
+                className: "banner banner--error",
+                style: "margin-bottom: 0.85rem;",
+                textContent: detail.error_message || "Evaluation failed.",
+              })
+            );
+          } else if (detail.is_stale) {
+            const staleBox = el("div", { className: "banner banner--warning", style: "margin-bottom: 0.85rem; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;" }, [
+              el("span", { textContent: `Evaluation is stale (${(detail.stale_reasons || []).join(", ") || "inputs changed"}).` }),
+              el("button", {
+                type: "button",
+                className: "btn btn-primary btn-sm",
+                textContent: "Re-evaluate Now",
+                onClick: async () => {
+                  close();
+                  await triggerEvaluation(jobId, { refresh: true });
+                },
+              }),
+            ]);
+            body.appendChild(staleBox);
+          }
+
+          const scoreLabel =
+            detail.suitability_score !== null && detail.suitability_score !== undefined
+              ? `${Number(detail.suitability_score).toFixed(1)}% (${detail.is_provisional ? "Provisional" : "Complete"})`
+              : "Unknown";
+          body.appendChild(
+            el("div", { className: "meta-kv", style: "margin-bottom: 0.9rem;" }, [
+              el("div", { className: "meta-kv-item" }, [
+                el("span", { className: "meta-kv-label", textContent: "Eligibility" }),
+                el("div", { style: "margin-top: 0.2rem;" }, [
+                  el("span", { className: `badge ${eligibilityBadgeClass(detail.eligibility_status)}`, textContent: detail.eligibility_status }),
+                ]),
+              ]),
+              el("div", { className: "meta-kv-item" }, [
+                el("span", { className: "meta-kv-label", textContent: "Suitability Score" }),
+                el("span", { className: "meta-kv-value", textContent: scoreLabel }),
+              ]),
+              el("div", { className: "meta-kv-item" }, [
+                el("span", { className: "meta-kv-label", textContent: "Completeness" }),
+                el("span", {
+                  className: "meta-kv-value",
+                  textContent: `${detail.evaluated_weight}/100 weight (${Number(detail.completeness_pct || 0).toFixed(0)}%) · ${detail.unknown_weight} unknown`,
+                }),
+              ]),
+              el("div", { className: "meta-kv-item" }, [
+                el("span", { className: "meta-kv-label", textContent: "Application Priority" }),
+                el("div", { style: "margin-top: 0.2rem;" }, [
+                  el("span", {
+                    className: `badge ${priorityBadgeClass(detail.priority_category)}`,
+                    textContent: `${detail.priority_category.replace(/_/g, " ")}${detail.priority_score !== null ? ` (${Number(detail.priority_score).toFixed(0)})` : ""}`,
+                  }),
+                ]),
+              ]),
+            ])
+          );
+
+          if (detail.eligibility_summary) {
+            body.appendChild(el("p", { className: "muted", textContent: detail.eligibility_summary }));
+          }
+
+          if (detail.priority_reasoning && detail.priority_reasoning.explanation) {
+            const pSec = el("div", { className: "eval-section" }, [
+              el("h3", { textContent: "Priority Reasoning (Location Excluded)" }),
+              el("p", { className: "muted", textContent: detail.priority_reasoning.explanation }),
+            ]);
+            const comps = detail.priority_reasoning.components || {};
+            const compEntries = Object.entries(comps);
+            if (compEntries.length) {
+              pSec.appendChild(
+                el(
+                  "div",
+                  { className: "chip-list", style: "margin-top: 0.4rem;" },
+                  compEntries.map(([k, v]) => el("span", { className: "chip", textContent: `${k.replace(/_/g, " ")}: ${v}` }))
+                )
+              );
+            }
+            body.appendChild(pSec);
+          }
+
+          const checks = detail.eligibility_checks || [];
+          if (checks.length) {
+            const cSec = el("div", { className: "eval-section" }, [el("h3", { textContent: "Eligibility Checks" })]);
+            const tbl = el("table", { className: "data-table" }, [
+              el("thead", {}, [
+                el("tr", {}, [
+                  el("th", { textContent: "Requirement" }),
+                  el("th", { textContent: "Class" }),
+                  el("th", { textContent: "Assessment" }),
+                  el("th", { textContent: "Explanation & Evidence" }),
+                ]),
+              ]),
+              el(
+                "tbody",
+                {},
+                checks.map((chk) =>
+                  el("tr", {}, [
+                    el("td", { textContent: chk.requirement }),
+                    el("td", { textContent: chk.classification }),
+                    el("td", {}, [
+                      el("span", { className: `badge ${factorStatusBadgeClass(chk.assessment)}`, textContent: chk.assessment.replace(/_/g, " ") }),
+                    ]),
+                    el("td", {}, [
+                      el("div", { textContent: chk.explanation }),
+                      chk.candidate_evidence && chk.candidate_evidence.length
+                        ? el("span", { className: "evidence-quote", textContent: `Candidate: ${chk.candidate_evidence.join(", ")}` })
+                        : null,
+                      chk.job_evidence && chk.job_evidence.length
+                        ? el("span", { className: "evidence-quote", textContent: `Job: ${chk.job_evidence.join(" | ")}` })
+                        : null,
+                    ]),
+                  ])
+                )
+              ),
+            ]);
+            cSec.appendChild(el("div", { className: "table-wrap" }, [tbl]));
+            body.appendChild(cSec);
+          }
+
+          const factors = Object.values(detail.factor_assessments || {});
+          if (factors.length) {
+            const fSec = el("div", { className: "eval-section" }, [el("h3", { textContent: "Weighted Suitability Breakdown (11 Factors)" })]);
+            const tbl = el("table", { className: "data-table" }, [
+              el("thead", {}, [
+                el("tr", {}, [
+                  el("th", { textContent: "Factor" }),
+                  el("th", { textContent: "Status" }),
+                  el("th", { textContent: "Points" }),
+                  el("th", { textContent: "Explanation & Evidence" }),
+                ]),
+              ]),
+              el(
+                "tbody",
+                {},
+                factors.map((f) =>
+                  el("tr", {}, [
+                    el("td", { textContent: `${f.label} (${f.max_weight})` }),
+                    el("td", {}, [el("span", { className: `badge ${factorStatusBadgeClass(f.status)}`, textContent: f.status })]),
+                    el("td", {
+                      textContent: f.status === "unknown" || f.awarded_points === null ? `Unknown / ${f.max_weight}` : `${f.awarded_points} / ${f.max_weight}`,
+                    }),
+                    el("td", {}, [
+                      el("div", { textContent: f.explanation }),
+                      f.candidate_evidence && f.candidate_evidence.length
+                        ? el("span", { className: "evidence-quote", textContent: `Candidate: ${f.candidate_evidence.join(", ")}` })
+                        : null,
+                      f.evidence_sources && f.evidence_sources.length
+                        ? el("span", { className: "evidence-quote", textContent: `Sources: ${f.evidence_sources.join(", ")}` })
+                        : null,
+                    ]),
+                  ])
+                )
+              ),
+            ]);
+            fSec.appendChild(el("div", { className: "table-wrap" }, [tbl]));
+            body.appendChild(fSec);
+          }
+
+          [
+            ["Key Strengths", detail.strengths || []],
+            ["Gaps", detail.gaps || []],
+            ["Missing Information", detail.missing_information || []],
+            ["Clarifications Needed", detail.clarification_needed || []],
+          ].forEach(([heading, items]) => {
+            if (!items.length) return;
+            const sec = el("div", { className: "eval-section" }, [
+              el("h3", { textContent: heading }),
+              el("ul", { className: "plain-list" }, items.map((line) => el("li", { textContent: line }))),
+            ]);
+            body.appendChild(sec);
+          });
+        },
+        actions: [
+          {
+            label: detail.effective_status === "failed" ? "Retry Evaluation" : "Re-evaluate",
+            className: "btn-primary btn-sm",
+            value: "reeval",
+          },
+          { label: "Close", className: "btn-secondary btn-sm", value: null },
+        ],
+      }).then((actionVal) => {
+        if (actionVal === "reeval") {
+          triggerEvaluation(jobId, { refresh: true, retry: detail.effective_status === "failed" });
+        }
+      });
+    } catch (err) {
+      showBanner(banner, err.message, "error");
     }
   }
 
@@ -355,13 +619,14 @@
     try {
       const params = new URLSearchParams();
       params.set("page", String(state.page));
-      ["q", "source", "company", "location", "work_arrangement", "employment_type", "description_status"].forEach((name) => {
+      ["q", "source", "company", "location", "work_arrangement", "employment_type", "description_status", "eligibility", "priority", "min_score", "evaluation_status"].forEach((name) => {
         const val = filterForm.elements[name].value.trim();
         if (val) params.set(name, val);
       });
 
       const payload = await apiFetch(`/api/jobs/discovered/?${params.toString()}`);
       const jobs = payload.results || [];
+      updateEvaluationPolling(jobs);
       document.getElementById("jobs-count-label").textContent = `${payload.count || 0} matching job(s)`;
 
       jobsListEl.textContent = "";
@@ -370,6 +635,7 @@
       jobs.forEach((job) => {
         const origHref = safeHttpsUrl(job.canonical_url);
         const appHref = safeHttpsUrl(job.application_url);
+        const ev = job.evaluation_summary;
 
         const badges = el("div", { className: "badge-row" }, [
           el("span", { className: "badge badge--preferred", textContent: `Source: ${(job.discovered_sources || [job.primary_source]).join(", ")}` }),
@@ -382,6 +648,33 @@
             : el("span", { className: "badge badge--unknown", textContent: "work mode unknown" }),
         ]);
 
+        if (ev) {
+          if (ev.effective_status === "pending" || ev.effective_status === "processing") {
+            badges.appendChild(el("span", { className: "badge badge--processing", textContent: `Evaluation ${ev.effective_status}` }));
+          } else if (ev.effective_status === "failed") {
+            badges.appendChild(el("span", { className: "badge badge--failed", textContent: "Evaluation failed" }));
+          } else {
+            badges.appendChild(el("span", { className: `badge ${eligibilityBadgeClass(ev.eligibility_status)}`, textContent: ev.eligibility_status === "unknown" ? "Eligibility unknown" : ev.eligibility_status }));
+            if (ev.suitability_score !== null && ev.suitability_score !== undefined) {
+              badges.appendChild(
+                el("span", {
+                  className: `badge ${ev.is_provisional ? "badge--processing" : "badge--completed"}`,
+                  textContent: `Suitability ${Number(ev.suitability_score).toFixed(0)}% (${ev.is_provisional ? `Provisional · ${Number(ev.completeness_pct).toFixed(0)}%` : "Verified"})`,
+                })
+              );
+            }
+            badges.appendChild(
+              el("span", {
+                className: `badge ${priorityBadgeClass(ev.priority_category)}`,
+                textContent: `Priority: ${ev.priority_category.replace(/_/g, " ")}`,
+              })
+            );
+            if (ev.is_stale) {
+              badges.appendChild(el("span", { className: "badge badge--stale", textContent: "Stale evaluation" }));
+            }
+          }
+        }
+
         const metaText = [
           job.company_name || "Company unknown",
           job.location || "Location unknown",
@@ -390,6 +683,9 @@
           `Destination: ${job.destination_type.replace(/_/g, " ")}`,
         ].join(" · ");
 
+        const evalBtnLabel = !ev ? "Evaluate Fit" : ev.effective_status === "failed" ? "Retry Evaluation" : "Re-evaluate";
+        const isEvalBusy = Boolean(ev && ["pending", "processing"].includes(ev.effective_status));
+
         const actions = el("div", { className: "entry-actions" }, [
           el("button", {
             type: "button",
@@ -397,6 +693,21 @@
             textContent: "View Details",
             onClick: () => openJobModal(job.id),
           }),
+          el("button", {
+            type: "button",
+            className: "btn btn-secondary btn-sm",
+            textContent: evalBtnLabel,
+            disabled: isEvalBusy ? "disabled" : null,
+            onClick: () => triggerEvaluation(job.id, { refresh: Boolean(ev), retry: Boolean(ev && ev.effective_status === "failed") }),
+          }),
+          ev && ["completed", "stale", "failed"].includes(ev.effective_status)
+            ? el("button", {
+                type: "button",
+                className: "btn btn-secondary btn-sm",
+                textContent: "View Evaluation",
+                onClick: () => openEvaluationModal(job.id, job.title),
+              })
+            : null,
           origHref
             ? el("a", {
                 href: origHref,

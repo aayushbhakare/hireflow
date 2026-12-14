@@ -83,8 +83,9 @@
       const data = discoverRes.value;
       const supported = (data.connectors || []).filter((c) => c.automated_discovery).length;
       const totalJobs = data.total_discovered_jobs || 0;
+      const totalEval = data.total_evaluated_jobs || 0;
       discoverStatus.textContent = `${totalJobs} job${totalJobs === 1 ? "" : "s"}`;
-      discoverMeta.textContent = `${supported} automated connector${supported === 1 ? "" : "s"} in registry.`;
+      discoverMeta.textContent = `${totalEval} evaluated · ${supported} automated connector${supported === 1 ? "" : "s"} in registry.`;
     } else {
       discoverStatus.textContent = "Unavailable";
     }

@@ -17,7 +17,8 @@ from .discovery import (
     run_source_discovery,
     sync_canonical_job_from_analysis,
 )
-from .models import DiscoveryRun, DiscoverySchedule, DiscoverySourceResult, JobDescriptionAnalysis
+from .evaluation import STALE_EVAL_TASK_SECONDS, run_job_evaluation
+from .models import DiscoveryRun, DiscoverySchedule, DiscoverySourceResult, JobDescriptionAnalysis, JobEvaluation
 
 logger = logging.getLogger(__name__)
 
@@ -220,3 +221,76 @@ def dispatch_due_discovery_schedules_task() -> int:
         except Exception:
             logger.exception("Scheduled discovery dispatch failed for user_id=%s", schedule.user_id)
     return dispatched
+
+
+def _mark_job_evaluation_failed(evaluation_id: str, reason: str) -> None:
+    JobEvaluation.objects.filter(pk=evaluation_id).update(
+        status=JobEvaluation.STATUS_FAILED,
+        error_message=reason[:255],
+        updated_at=timezone.now(),
+    )
+
+
+@shared_task(
+    bind=True,
+    max_retries=1,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=45,
+    time_limit=60,
+)
+def evaluate_job_task(self, evaluation_id: str, force: bool = False) -> str:
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_EVAL_TASK_SECONDS)
+    with transaction.atomic():
+        evaluation = (
+            JobEvaluation.objects.select_for_update(of=("self",))
+            .select_related("user", "canonical_job")
+            .filter(pk=evaluation_id)
+            .first()
+        )
+        if evaluation is None:
+            return "missing"
+        if evaluation.status == JobEvaluation.STATUS_PROCESSING and evaluation.updated_at >= stale_cutoff:
+            return "skipped"
+        if evaluation.status == JobEvaluation.STATUS_COMPLETED and not force:
+            return "skipped"
+        evaluation.status = JobEvaluation.STATUS_PROCESSING
+        evaluation.error_message = ""
+        evaluation.save(update_fields=["status", "error_message", "updated_at"])
+
+    try:
+        run_job_evaluation(evaluation)
+    except SoftTimeLimitExceeded:
+        logger.warning("Job evaluation timed out for evaluation_id=%s", evaluation_id)
+        _mark_job_evaluation_failed(evaluation_id, "Job evaluation timed out.")
+        return "failed"
+    except OperationalError as exc:
+        logger.warning("Transient database error during job evaluation evaluation_id=%s", evaluation_id)
+        if self.request.retries < self.max_retries:
+            JobEvaluation.objects.filter(pk=evaluation_id).update(
+                status=JobEvaluation.STATUS_PENDING,
+                updated_at=timezone.now(),
+            )
+            raise self.retry(exc=exc)
+        _mark_job_evaluation_failed(evaluation_id, "Database error while evaluating job.")
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error during job evaluation evaluation_id=%s", evaluation_id)
+        _mark_job_evaluation_failed(evaluation_id, "Unexpected error while evaluating job.")
+        return "failed"
+
+    return "completed"
+
+
+def enqueue_job_evaluation(evaluation_id: str, *, force: bool = False) -> None:
+    def _dispatch():
+        try:
+            evaluate_job_task.delay(evaluation_id, force=force)
+        except Exception:
+            logger.exception("Failed to enqueue job evaluation evaluation_id=%s", evaluation_id)
+            _mark_job_evaluation_failed(
+                evaluation_id,
+                "Background processing queue is unavailable. Retry when worker/broker is ready.",
+            )
+
+    transaction.on_commit(_dispatch)

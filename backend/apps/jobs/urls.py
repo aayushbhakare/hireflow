@@ -14,12 +14,20 @@ from .views import (
     JobDescriptionAnalysisDetailView,
     JobDescriptionAnalysisListCreateView,
     JobDescriptionAnalysisRetryView,
+    JobEvaluateView,
+    JobEvaluationDetailView,
+    JobEvaluationListView,
+    JobEvaluationRetryView,
 )
 
 urlpatterns = [
     path("analyses/", JobDescriptionAnalysisListCreateView.as_view(), name="job-analysis-list-create"),
     path("analyses/<uuid:analysis_id>/", JobDescriptionAnalysisDetailView.as_view(), name="job-analysis-detail"),
     path("analyses/<uuid:analysis_id>/retry/", JobDescriptionAnalysisRetryView.as_view(), name="job-analysis-retry"),
+    path("evaluations/", JobEvaluationListView.as_view(), name="job-evaluation-list"),
+    path("<uuid:job_id>/evaluate/", JobEvaluateView.as_view(), name="job-evaluate"),
+    path("<uuid:job_id>/evaluation/", JobEvaluationDetailView.as_view(), name="job-evaluation-detail"),
+    path("<uuid:job_id>/evaluation/retry/", JobEvaluationRetryView.as_view(), name="job-evaluation-retry"),
     path("discovery/connectors/", DiscoveryConnectorCatalogView.as_view(), name="discovery-connectors"),
     path("discovery/schedule/", DiscoveryScheduleView.as_view(), name="discovery-schedule"),
     path("discovery/schedule/pause/", DiscoverySchedulePauseView.as_view(), name="discovery-schedule-pause"),

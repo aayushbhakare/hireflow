@@ -72,7 +72,7 @@ Endpoints and pages available:
 - `http://127.0.0.1:8000/login/`, `/register/`, `/verify-email/`, `/reset-password/` (Auth)
 - `http://127.0.0.1:8000/profile/` (Candidate Profile)
 - `http://127.0.0.1:8000/resumes/` (Resume Library & Resume Intelligence)
-- `http://127.0.0.1:8000/jobs/discover/` (Job Discovery & Connectors — see [DISCOVERY_AND_CONNECTORS.md](DISCOVERY_AND_CONNECTORS.md))
+- `http://127.0.0.1:8000/jobs/discover/` (Job Discovery, Eligibility, Suitability & Priority — see [DISCOVERY_AND_CONNECTORS.md](DISCOVERY_AND_CONNECTORS.md) and [EVALUATION_AND_SCORING.md](EVALUATION_AND_SCORING.md))
 - `http://127.0.0.1:8000/jobs/analyze/` (Job Description Analysis)
 - `http://127.0.0.1:8000/preferences/` (Job Preferences)
 - `http://127.0.0.1:8000/portals/` (Portal Connections)

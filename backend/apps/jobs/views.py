@@ -24,7 +24,12 @@ from .discovery import (
     get_or_create_schedule,
     refresh_single_job,
 )
-from .models import CanonicalJob, DiscoveryRun, JobDescriptionAnalysis
+from .evaluation import (
+    STALE_EVAL_TASK_SECONDS,
+    compute_user_evaluation_base_state,
+    request_job_evaluation,
+)
+from .models import CanonicalJob, DiscoveryRun, JobDescriptionAnalysis, JobEvaluation
 from .serializers import (
     CanonicalJobDetailSerializer,
     CanonicalJobListSerializer,
@@ -34,9 +39,12 @@ from .serializers import (
     JobDescriptionDetailSerializer,
     JobDescriptionListSerializer,
     JobDescriptionSubmitSerializer,
+    JobEvaluationDetailSerializer,
+    JobEvaluationListSerializer,
+    JobEvaluationRequestSerializer,
     JobSourceListingSerializer,
 )
-from .tasks import enqueue_discovery_run, enqueue_job_analysis
+from .tasks import enqueue_discovery_run, enqueue_job_analysis, enqueue_job_evaluation
 
 
 class JobDescriptionAnalysisListCreateView(APIView):
@@ -140,6 +148,10 @@ class DiscoveryConnectorCatalogView(APIView):
                 "connectors": connectors,
                 "reconnection_alerts": alerts,
                 "total_discovered_jobs": CanonicalJob.objects.filter(user=request.user).count(),
+                "total_evaluated_jobs": JobEvaluation.objects.filter(
+                    user=request.user,
+                    status__in={JobEvaluation.STATUS_COMPLETED, JobEvaluation.STATUS_STALE},
+                ).count(),
             }
         )
 
@@ -232,6 +244,50 @@ class DiscoveryRunDetailView(APIView):
         return Response(DiscoveryRunSerializer(run).data)
 
 
+def _parse_score_param(raw: str, param_name: str) -> float | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+    except ValueError as exc:
+        raise ValidationError({param_name: f"'{param_name}' must be a valid number between 0 and 100."}) from exc
+    if val < 0.0 or val > 100.0:
+        raise ValidationError({param_name: f"'{param_name}' must be between 0 and 100."})
+    return val
+
+
+def _parse_evaluation_filters(params, *, status_param: str = "status") -> dict:
+    valid_elig = {c[0] for c in JobEvaluation.ELIGIBILITY_CHOICES}
+    valid_prio = {c[0] for c in JobEvaluation.PRIORITY_CHOICES}
+    valid_status = {c[0] for c in JobEvaluation.STATUS_CHOICES}
+
+    eligibility = (params.get("eligibility") or "").strip().lower()
+    if eligibility and eligibility not in valid_elig:
+        raise ValidationError({"eligibility": f"Unsupported eligibility filter '{eligibility}'."})
+
+    priority = (params.get("priority") or "").strip().lower()
+    if priority and priority not in valid_prio:
+        raise ValidationError({"priority": f"Unsupported priority filter '{priority}'."})
+
+    eval_status = (params.get(status_param) or "").strip().lower()
+    if eval_status and eval_status not in valid_status:
+        raise ValidationError({status_param: f"Unsupported evaluation status '{eval_status}'."})
+
+    min_score = _parse_score_param(params.get("min_score") or "", "min_score")
+    max_score = _parse_score_param(params.get("max_score") or "", "max_score")
+    if min_score is not None and max_score is not None and min_score > max_score:
+        raise ValidationError({"min_score": "'min_score' cannot exceed 'max_score'."})
+
+    return {
+        "eligibility": eligibility,
+        "priority": priority,
+        "status": eval_status,
+        "min_score": min_score,
+        "max_score": max_score,
+    }
+
+
 class CanonicalJobListView(APIView):
     permission_classes = [IsAuthenticated]
     pagination_class = DiscoveredJobPagination
@@ -240,7 +296,7 @@ class CanonicalJobListView(APIView):
         qs = (
             CanonicalJob.objects.filter(user=request.user)
             .select_related("analysis")
-            .prefetch_related("source_listings")
+            .prefetch_related("source_listings", "evaluations")
         )
         params = request.query_params
 
@@ -284,9 +340,24 @@ class CanonicalJobListView(APIView):
         if disc_after is not None:
             qs = qs.filter(first_discovered_at__date__gte=disc_after)
 
+        eval_filters = _parse_evaluation_filters(params, status_param="evaluation_status")
+        if eval_filters["eligibility"]:
+            qs = qs.filter(evaluations__user=request.user, evaluations__eligibility_status=eval_filters["eligibility"])
+        if eval_filters["priority"]:
+            qs = qs.filter(evaluations__user=request.user, evaluations__priority_category=eval_filters["priority"])
+        if eval_filters["status"]:
+            qs = qs.filter(evaluations__user=request.user, evaluations__status=eval_filters["status"])
+        if eval_filters["min_score"] is not None:
+            qs = qs.filter(evaluations__user=request.user, evaluations__suitability_score__gte=eval_filters["min_score"])
+        if eval_filters["max_score"] is not None:
+            qs = qs.filter(evaluations__user=request.user, evaluations__suitability_score__lte=eval_filters["max_score"])
+        if any(eval_filters.values()) or eval_filters["min_score"] is not None or eval_filters["max_score"] is not None:
+            qs = qs.distinct()
+
+        base_state = compute_user_evaluation_base_state(request.user)
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(qs, request, view=self)
-        serialized = CanonicalJobListSerializer(page, many=True).data
+        serialized = CanonicalJobListSerializer(page, many=True, context={"eval_base_state": base_state}).data
         return paginator.get_paginated_response(serialized)
 
 
@@ -295,11 +366,12 @@ class CanonicalJobDetailView(APIView):
 
     def get(self, request, job_id):
         job = get_object_or_404(
-            CanonicalJob.objects.select_related("analysis").prefetch_related("source_listings"),
+            CanonicalJob.objects.select_related("analysis").prefetch_related("source_listings", "evaluations"),
             pk=job_id,
             user=request.user,
         )
-        return Response(CanonicalJobDetailSerializer(job).data)
+        base_state = compute_user_evaluation_base_state(request.user)
+        return Response(CanonicalJobDetailSerializer(job, context={"eval_base_state": base_state}).data)
 
 
 class CanonicalJobSourcesView(APIView):
@@ -348,5 +420,107 @@ class CanonicalJobRefreshView(APIView):
             code_status = status.HTTP_503_SERVICE_UNAVAILABLE if exc.retryable else status.HTTP_400_BAD_REQUEST
             return Response({"detail": str(exc), "code": exc.code}, status=code_status)
 
-        refreshed = CanonicalJob.objects.select_related("analysis").prefetch_related("source_listings").get(pk=updated.pk)
-        return Response({"refresh_action": action, "job": CanonicalJobDetailSerializer(refreshed).data})
+        refreshed = CanonicalJob.objects.select_related("analysis").prefetch_related("source_listings", "evaluations").get(pk=updated.pk)
+        base_state = compute_user_evaluation_base_state(request.user)
+        return Response({"refresh_action": action, "job": CanonicalJobDetailSerializer(refreshed, context={"eval_base_state": base_state}).data})
+
+
+class JobEvaluateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, job_id):
+        job = get_object_or_404(CanonicalJob.objects.select_related("analysis"), pk=job_id, user=request.user)
+        serializer = JobEvaluationRequestSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        refresh = serializer.validated_data.get("refresh", False)
+
+        evaluation, should_enqueue = request_job_evaluation(user=request.user, job=job, refresh=refresh)
+        if should_enqueue:
+            enqueue_job_evaluation(str(evaluation.id), force=refresh)
+        base_state = compute_user_evaluation_base_state(request.user)
+        payload = JobEvaluationDetailSerializer(evaluation, context={"eval_base_state": base_state}).data
+        payload["reused"] = not should_enqueue and evaluation.status == JobEvaluation.STATUS_COMPLETED
+        http_status = (
+            status.HTTP_202_ACCEPTED
+            if should_enqueue or evaluation.status in {JobEvaluation.STATUS_PENDING, JobEvaluation.STATUS_PROCESSING}
+            else status.HTTP_200_OK
+        )
+        return Response(payload, status=http_status)
+
+
+class JobEvaluationDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, job_id):
+        job = get_object_or_404(CanonicalJob, pk=job_id, user=request.user)
+        evaluation = get_object_or_404(
+            JobEvaluation.objects.select_related("canonical_job", "canonical_job__analysis"),
+            user=request.user,
+            canonical_job=job,
+        )
+        base_state = compute_user_evaluation_base_state(request.user)
+        return Response(JobEvaluationDetailSerializer(evaluation, context={"eval_base_state": base_state}).data)
+
+
+class JobEvaluationRetryView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, job_id):
+        job = get_object_or_404(CanonicalJob, pk=job_id, user=request.user)
+        stale_cutoff = timezone.now() - timedelta(seconds=STALE_EVAL_TASK_SECONDS)
+        with transaction.atomic():
+            evaluation = get_object_or_404(
+                JobEvaluation.objects.select_for_update(),
+                user=request.user,
+                canonical_job=job,
+            )
+            is_active = (
+                evaluation.status in {JobEvaluation.STATUS_PENDING, JobEvaluation.STATUS_PROCESSING}
+                and evaluation.updated_at >= stale_cutoff
+            )
+            if is_active:
+                base_state = compute_user_evaluation_base_state(request.user)
+                return Response(
+                    JobEvaluationDetailSerializer(evaluation, context={"eval_base_state": base_state}).data,
+                    status=status.HTTP_202_ACCEPTED,
+                )
+            evaluation.status = JobEvaluation.STATUS_PENDING
+            evaluation.error_message = ""
+            evaluation.save(update_fields=["status", "error_message", "updated_at"])
+            enqueue_job_evaluation(str(evaluation.id), force=True)
+
+        base_state = compute_user_evaluation_base_state(request.user)
+        return Response(
+            JobEvaluationDetailSerializer(evaluation, context={"eval_base_state": base_state}).data,
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class JobEvaluationListView(APIView):
+    permission_classes = [IsAuthenticated]
+    pagination_class = DiscoveredJobPagination
+
+    def get(self, request):
+        params = request.query_params
+        eval_filters = _parse_evaluation_filters(params, status_param="status")
+        qs = JobEvaluation.objects.filter(user=request.user).select_related("canonical_job", "canonical_job__analysis")
+
+        q = (params.get("q") or "").strip()
+        if q:
+            qs = qs.filter(Q(canonical_job__title__icontains=q) | Q(canonical_job__company_name__icontains=q))
+        if eval_filters["eligibility"]:
+            qs = qs.filter(eligibility_status=eval_filters["eligibility"])
+        if eval_filters["priority"]:
+            qs = qs.filter(priority_category=eval_filters["priority"])
+        if eval_filters["status"]:
+            qs = qs.filter(status=eval_filters["status"])
+        if eval_filters["min_score"] is not None:
+            qs = qs.filter(suitability_score__gte=eval_filters["min_score"])
+        if eval_filters["max_score"] is not None:
+            qs = qs.filter(suitability_score__lte=eval_filters["max_score"])
+
+        base_state = compute_user_evaluation_base_state(request.user)
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        serialized = JobEvaluationListSerializer(page, many=True, context={"eval_base_state": base_state}).data
+        return paginator.get_paginated_response(serialized)

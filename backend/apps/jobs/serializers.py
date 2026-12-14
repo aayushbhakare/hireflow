@@ -5,12 +5,14 @@ from apps.portals.services import reject_forbidden_secret_keys
 from .analyzer import JobDescriptionInputError, validate_job_description_text
 from .connectors import CONNECTOR_REGISTRY
 from .discovery import validate_company_urls
+from .evaluation import compute_evaluation_input_state, get_stale_reasons
 from .models import (
     CanonicalJob,
     DiscoveryRun,
     DiscoverySchedule,
     DiscoverySourceResult,
     JobDescriptionAnalysis,
+    JobEvaluation,
     JobSourceListing,
 )
 from .network import UnsafeURLError
@@ -215,6 +217,7 @@ class CanonicalJobListSerializer(serializers.ModelSerializer):
     discovered_sources = serializers.SerializerMethodField()
     analysis_id = serializers.UUIDField(read_only=True)
     analysis_status = serializers.SerializerMethodField()
+    evaluation_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = CanonicalJob
@@ -245,6 +248,7 @@ class CanonicalJobListSerializer(serializers.ModelSerializer):
             "last_seen_at",
             "analysis_id",
             "analysis_status",
+            "evaluation_summary",
         )
         read_only_fields = fields
 
@@ -253,6 +257,109 @@ class CanonicalJobListSerializer(serializers.ModelSerializer):
 
     def get_analysis_status(self, obj: CanonicalJob) -> str | None:
         return obj.analysis.status if obj.analysis else None
+
+    def get_evaluation_summary(self, obj: CanonicalJob) -> dict | None:
+        evals = list(obj.evaluations.all())
+        if not evals:
+            return None
+        ev = evals[0]
+        base_state = self.context.get("eval_base_state")
+        state = compute_evaluation_input_state(ev.user, obj, base_state=base_state)
+        stale_reasons = get_stale_reasons(ev, state)
+        stale = ev.status == JobEvaluation.STATUS_STALE or bool(stale_reasons)
+        effective_status = JobEvaluation.STATUS_STALE if stale else ev.status
+        return {
+            "id": str(ev.id),
+            "status": ev.status,
+            "effective_status": effective_status,
+            "is_stale": stale,
+            "stale_reasons": stale_reasons,
+            "eligibility_status": ev.eligibility_status,
+            "suitability_score": float(ev.suitability_score) if ev.suitability_score is not None else None,
+            "completeness_pct": float(ev.completeness_pct),
+            "is_provisional": ev.is_provisional,
+            "priority_category": ev.priority_category,
+            "priority_score": float(ev.priority_score) if ev.priority_score is not None else None,
+            "evaluated_at": ev.evaluated_at.isoformat() if ev.evaluated_at else None,
+        }
+
+
+class JobEvaluationRequestSerializer(serializers.Serializer):
+    refresh = serializers.BooleanField(required=False, default=False)
+
+
+class JobEvaluationListSerializer(serializers.ModelSerializer):
+    job_title = serializers.CharField(source="canonical_job.title", read_only=True)
+    company_name = serializers.CharField(source="canonical_job.company_name", read_only=True)
+    primary_source = serializers.CharField(source="canonical_job.primary_source", read_only=True)
+    is_stale = serializers.SerializerMethodField()
+    effective_status = serializers.SerializerMethodField()
+    stale_reasons = serializers.SerializerMethodField()
+
+    class Meta:
+        model = JobEvaluation
+        fields = (
+            "id",
+            "canonical_job_id",
+            "job_title",
+            "company_name",
+            "primary_source",
+            "status",
+            "effective_status",
+            "is_stale",
+            "stale_reasons",
+            "error_message",
+            "eligibility_status",
+            "eligibility_summary",
+            "suitability_score",
+            "earned_points",
+            "evaluated_weight",
+            "unknown_weight",
+            "completeness_pct",
+            "is_provisional",
+            "priority_category",
+            "priority_score",
+            "evaluation_version",
+            "scoring_config_version",
+            "ai_used",
+            "evaluated_at",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+    def _stale_reasons(self, obj: JobEvaluation) -> list[str]:
+        base_state = self.context.get("eval_base_state")
+        state = compute_evaluation_input_state(obj.user, obj.canonical_job, base_state=base_state)
+        return get_stale_reasons(obj, state)
+
+    def get_stale_reasons(self, obj: JobEvaluation) -> list[str]:
+        return self._stale_reasons(obj)
+
+    def get_is_stale(self, obj: JobEvaluation) -> bool:
+        return obj.status == JobEvaluation.STATUS_STALE or bool(self._stale_reasons(obj))
+
+    def get_effective_status(self, obj: JobEvaluation) -> str:
+        return JobEvaluation.STATUS_STALE if self.get_is_stale(obj) else obj.status
+
+
+class JobEvaluationDetailSerializer(JobEvaluationListSerializer):
+    class Meta(JobEvaluationListSerializer.Meta):
+        fields = JobEvaluationListSerializer.Meta.fields + (
+            "eligibility_checks",
+            "factor_assessments",
+            "strengths",
+            "gaps",
+            "missing_information",
+            "clarification_needed",
+            "priority_reasoning",
+            "prompt_version",
+            "ai_provider",
+            "ai_model",
+            "cache_hit",
+            "evidence_warnings",
+        )
+        read_only_fields = fields
 
 
 class CanonicalJobDetailSerializer(CanonicalJobListSerializer):

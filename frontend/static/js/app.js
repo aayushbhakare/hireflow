@@ -94,6 +94,8 @@
   function closeModal(result = null) {
     if (!modalBackdrop) return;
     modalBackdrop.classList.add("hidden");
+    const dialogEl = modalBackdrop.querySelector(".hf-modal-dialog");
+    if (dialogEl) dialogEl.classList.remove("is-wide");
     modalBody.textContent = "";
     modalActions.textContent = "";
     if (activeModalResolve) {
