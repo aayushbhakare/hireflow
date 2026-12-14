@@ -26,6 +26,7 @@ class FoundationTests(TestCase):
             ("/reset-password/", "/static/js/auth.js"),
             ("/profile/", "/static/js/profile.js"),
             ("/resumes/", "/static/js/resumes.js"),
+            ("/jobs/analyze/", "/static/js/job_analysis.js"),
             ("/preferences/", "/static/js/preferences.js"),
             ("/portals/", "/static/js/portals.js"),
             ("/ai/", "/static/js/ai.js"),
@@ -36,6 +37,7 @@ class FoundationTests(TestCase):
             self.assertContains(res, "/static/css/app.css")
             self.assertContains(res, "/static/js/app.js")
             self.assertContains(res, script)
+            self.assertContains(res, 'href="/jobs/analyze/"')
             self.assertContains(res, 'href="/preferences/"')
             self.assertContains(res, 'href="/portals/"')
 

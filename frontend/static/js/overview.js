@@ -7,11 +7,12 @@
   const banner = document.getElementById("status-banner");
 
   async function loadSummary() {
-    const [profileRes, resumesRes, prefsRes, portalsRes] = await Promise.allSettled([
+    const [profileRes, resumesRes, prefsRes, portalsRes, jdRes] = await Promise.allSettled([
       apiFetch("/api/profile/"),
       apiFetch("/api/resumes/"),
       apiFetch("/api/preferences/"),
       apiFetch("/api/portals/"),
+      apiFetch("/api/jobs/analyses/"),
     ]);
 
     const profileStatus = document.getElementById("ov-profile-status");
@@ -62,6 +63,17 @@
       portalsMeta.textContent = `${initiated} portal${initiated === 1 ? "" : "s"} configured or pending setup.`;
     } else {
       portalsStatus.textContent = "Unavailable";
+    }
+
+    const jdStatus = document.getElementById("ov-jd-status");
+    const jdMeta = document.getElementById("ov-jd-meta");
+    if (jdRes.status === "fulfilled") {
+      const analyses = jdRes.value;
+      const done = analyses.filter((a) => a.status === "completed").length;
+      jdStatus.textContent = `${analyses.length} analyzed`;
+      jdMeta.textContent = `${done} completed structured job breakdown${done === 1 ? "" : "s"}.`;
+    } else {
+      jdStatus.textContent = "Unavailable";
     }
   }
 

@@ -36,6 +36,7 @@ INSTALLED_APPS = [
     "apps.preferences",
     "apps.portals",
     "apps.ai",
+    "apps.jobs",
 ]
 
 MIDDLEWARE = [

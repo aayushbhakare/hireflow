@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Job Description Analysis — HireFlow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-gate" class="panel hidden">
+    <h1 class="page-title">Sign in required</h1>
+    <p class="page-subtitle">Please sign in to analyze job descriptions and view structured requirement breakdowns.</p>
+    <div class="action-row" style="margin-top: 1rem;">
+      <a href="/login/?next=/jobs/analyze/" class="btn btn-primary">Sign In</a>
+      <a href="/register/" class="btn btn-secondary">Create Account</a>
+    </div>
+  </section>
+
+  <section id="jd-workspace" class="hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Job Description Analysis</h1>
+        <p class="page-subtitle">
+          Paste a job description to extract structured requirements classified as mandatory, preferred, informational, or unknown.
+        </p>
+      </div>
+      <span id="jd-user-email" class="muted"></span>
+    </div>
+
+    <section class="panel">
+      <h2>Analyze Job Description</h2>
+      <p class="muted">
+        Missing compensation, experience, or work details remain marked as unknown. Location is stored purely as factual filter metadata and is never scored.
+      </p>
+      <form id="jd-form" class="stack-form">
+        <div class="form-grid">
+          <label>
+            Job title label (optional)
+            <input type="text" name="title_hint" maxlength="160" placeholder="Auto-detected if left blank">
+          </label>
+          <label>
+            Company label (optional)
+            <input type="text" name="company_hint" maxlength="160" placeholder="Auto-detected if left blank">
+          </label>
+        </div>
+        <label>
+          Job description text (30–25,000 characters)
+          <textarea
+            id="jd-raw-input"
+            name="raw_description"
+            rows="9"
+            maxlength="25000"
+            required
+            placeholder="Paste the full job posting description here..."
+          ></textarea>
+        </label>
+        <div class="section-header">
+          <span id="jd-char-count" class="muted">0 / 25,000 characters</span>
+          <div class="action-row">
+            <label class="checkbox-row">
+              <input type="checkbox" name="refresh">
+              Force re-analysis if duplicate exists
+            </label>
+            <button id="jd-submit-btn" type="submit" class="btn btn-primary">Analyze Job Description</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <h2>Recent Analyses</h2>
+        <button id="jd-refresh-list-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+      </div>
+      <div id="jd-loading" class="muted hidden">Loading analyses...</div>
+      <div id="jd-empty" class="empty-state hidden">
+        No job description analyses yet. Paste a job description above to analyze it.
+      </div>
+      <div id="jd-list" class="card-stack"></div>
+    </section>
+
+    <section id="jd-detail-panel" class="panel hidden">
+      <div class="section-header">
+        <div>
+          <h2 id="jd-detail-title">Job Breakdown</h2>
+          <p id="jd-detail-subtitle" class="muted"></p>
+        </div>
+        <div class="action-row">
+          <button id="jd-reanalyze-btn" type="button" class="btn btn-secondary btn-sm">Re-analyze</button>
+          <button id="jd-close-detail-btn" type="button" class="btn btn-secondary btn-sm">Close</button>
+        </div>
+      </div>
+
+      <div id="jd-detail-badges" class="badge-row" style="margin-bottom: 0.75rem;"></div>
+      <div id="jd-detail-status-box"></div>
+      <div id="jd-detail-body"></div>
+    </section>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/job_analysis.js' %}"></script>
+{% endblock %}

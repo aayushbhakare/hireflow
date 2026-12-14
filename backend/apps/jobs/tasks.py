@@ -1,0 +1,105 @@
+import logging
+
+from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
+from django.db import transaction
+from django.utils import timezone
+
+from apps.ai.types import AIServiceError, safe_ai_error_message
+
+from .analyzer import JobDescriptionInputError, run_job_description_analysis
+from .models import JobDescriptionAnalysis
+
+logger = logging.getLogger(__name__)
+
+
+def _mark_job_analysis_failed(analysis_id: str, reason: str) -> None:
+    JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(
+        status=JobDescriptionAnalysis.STATUS_FAILED,
+        error_message=reason[:255],
+        updated_at=timezone.now(),
+    )
+
+
+@shared_task(
+    bind=True,
+    max_retries=1,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=45,
+    time_limit=60,
+)
+def analyze_job_description_task(self, analysis_id: str, force: bool = False) -> str:
+    with transaction.atomic():
+        analysis = (
+            JobDescriptionAnalysis.objects.select_for_update(of=("self",))
+            .select_related("user")
+            .filter(pk=analysis_id)
+            .first()
+        )
+        if analysis is None:
+            return "missing"
+        if analysis.status == JobDescriptionAnalysis.STATUS_PROCESSING:
+            return "skipped"
+        if analysis.status == JobDescriptionAnalysis.STATUS_COMPLETED and not force:
+            return "skipped"
+        analysis.status = JobDescriptionAnalysis.STATUS_PROCESSING
+        analysis.error_message = ""
+        analysis.save(update_fields=["status", "error_message", "updated_at"])
+
+    try:
+        response = run_job_description_analysis(analysis)
+    except SoftTimeLimitExceeded:
+        logger.warning("Job analysis timed out for analysis_id=%s", analysis_id)
+        _mark_job_analysis_failed(analysis_id, "Job description analysis timed out.")
+        return "failed"
+    except JobDescriptionInputError as exc:
+        logger.info("Job analysis input rejected for analysis_id=%s", analysis_id)
+        _mark_job_analysis_failed(analysis_id, str(exc)[:255])
+        return "failed"
+    except AIServiceError as exc:
+        logger.warning("Job analysis AI failure for analysis_id=%s category=%s", analysis_id, exc.category)
+        _mark_job_analysis_failed(analysis_id, safe_ai_error_message(exc))
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error during job analysis analysis_id=%s", analysis_id)
+        _mark_job_analysis_failed(analysis_id, "Unexpected error while analyzing job description.")
+        return "failed"
+
+    job_info = response.data.get("job_info") or {}
+    inferred_title = str(job_info.get("job_title") or "").strip()[:160]
+    inferred_company = str(job_info.get("company_name") or "").strip()[:160]
+
+    update_fields: dict = {
+        "status": JobDescriptionAnalysis.STATUS_COMPLETED,
+        "error_message": "",
+        "prompt_version": response.prompt_version,
+        "ai_provider": response.provider,
+        "ai_model": response.model_id,
+        "cache_hit": response.cache_hit,
+        "fallback_used": response.fallback_used,
+        "structured_data": response.data,
+        "analyzed_at": timezone.now(),
+        "updated_at": timezone.now(),
+    }
+    if not analysis.title_hint and inferred_title:
+        update_fields["title_hint"] = inferred_title
+    if not analysis.company_hint and inferred_company:
+        update_fields["company_hint"] = inferred_company
+
+    JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(**update_fields)
+    return "completed"
+
+
+def enqueue_job_analysis(analysis_id: str, *, force: bool = False) -> None:
+    def _dispatch():
+        try:
+            analyze_job_description_task.delay(analysis_id, force=force)
+        except Exception:
+            logger.exception("Failed to enqueue job description analysis analysis_id=%s", analysis_id)
+            _mark_job_analysis_failed(
+                analysis_id,
+                "Background processing queue is unavailable. Retry when worker/broker is ready.",
+            )
+
+    transaction.on_commit(_dispatch)

@@ -104,6 +104,11 @@ HireFlow/
    python browser_worker/verify_setup.py
    ```
 
+## Phase 6 Features
+
+- **Resume Intelligence (`/resumes/`):** Runs AI analysis on extracted resume text (via Celery and the central `AIService`), separating explicit findings, AI observations, and unverified profile comparison highlights (`matching`, `missing from profile`, `absent from resume`, `conflicts`, `clarifications`).
+- **Job Description Analysis (`/jobs/analyze/`):** Extracts structured requirements from pasted or connector-supplied job descriptions (`mandatory`, `preferred`, `informational`, `unknown`) with supporting evidence quotes, deduplicates repeated descriptions per user, and preserves missing details as `unknown`.
+
 ## Troubleshooting
 
 - **PostgreSQL port mismatch:** Update `POSTGRES_PORT` in `.env` to match your local PostgreSQL instance.
