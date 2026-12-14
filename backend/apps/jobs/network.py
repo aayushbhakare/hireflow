@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
+import http.client
 import ipaddress
 import logging
 import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -101,12 +103,19 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _is_public_ip(ip_str: str) -> bool:
+    cleaned = str(ip_str or "").strip()
+    if not cleaned or "%" in cleaned:
+        return False
     try:
-        ip_obj = ipaddress.ip_address(ip_str)
+        ip_obj = ipaddress.ip_address(cleaned)
     except ValueError:
         return False
     if getattr(ip_obj, "ipv4_mapped", None) is not None:
-        ip_obj = ip_obj.ipv4_mapped
+        return _is_public_ip(str(ip_obj.ipv4_mapped))
+    if getattr(ip_obj, "sixtofour", None) is not None:
+        return _is_public_ip(str(ip_obj.sixtofour))
+    if getattr(ip_obj, "teredo", None) is not None:
+        return False
     return (
         ip_obj.is_global
         and not ip_obj.is_private
@@ -118,8 +127,8 @@ def _is_public_ip(ip_str: str) -> bool:
     )
 
 
-def validate_public_https_url(raw_url: str) -> str:
-    """Validate that raw_url is a clean public HTTPS URL free of SSRF targets."""
+def _resolve_public_targets(raw_url: str) -> tuple[str, str, list[tuple[str, int]]]:
+    """Resolve and validate raw_url once, returning (cleaned_url, hostname, [(ip, family), ...])."""
     cleaned = str(raw_url or "").strip()
     if not cleaned:
         raise UnsafeURLError("URL is required.")
@@ -135,31 +144,48 @@ def validate_public_https_url(raw_url: str) -> str:
         raise UnsafeURLError("Non-standard ports are not permitted.")
 
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
+    if not hostname or "%" in hostname:
         raise UnsafeURLError("URL must contain a valid hostname.")
     if hostname in BLOCKED_HOSTNAMES or any(hostname.endswith(suffix) for suffix in BLOCKED_SUFFIXES):
         raise UnsafeURLError("Internal or loopback hostnames are not permitted.")
 
     # Reject literal private/loopback/metadata IP addresses immediately.
     try:
-        ipaddress.ip_address(hostname)
+        literal_ip = ipaddress.ip_address(hostname)
     except ValueError:
         pass
     else:
         if not _is_public_ip(hostname):
             raise UnsafeURLError("Non-public IP addresses are not permitted.")
-        return cleaned
+        fam = socket.AF_INET6 if literal_ip.version == 6 else socket.AF_INET
+        return cleaned, hostname, [(hostname, fam)]
 
     try:
         infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise UnsafeURLError(f"Hostname '{hostname}' could not be resolved safely.") from exc
 
-    addresses = {info[4][0] for info in infos if info[4]}
-    if not addresses or any(not _is_public_ip(addr) for addr in addresses):
+    targets: list[tuple[str, int]] = []
+    seen_ips: set[str] = set()
+    for info in infos:
+        if not info[4]:
+            continue
+        addr = info[4][0]
+        if not _is_public_ip(addr):
+            raise UnsafeURLError("URL resolved to a non-public or restricted IP address.")
+        if addr not in seen_ips:
+            seen_ips.add(addr)
+            targets.append((addr, info[0]))
+
+    if not targets:
         raise UnsafeURLError("URL resolved to a non-public or restricted IP address.")
 
-    return cleaned
+    return cleaned, hostname, targets
+
+
+def validate_public_https_url(raw_url: str) -> str:
+    """Validate that raw_url is a clean public HTTPS URL free of SSRF targets."""
+    return _resolve_public_targets(raw_url)[0]
 
 
 def canonicalize_url(raw_url: str) -> str:
@@ -195,7 +221,13 @@ def host_matches_domain(hostname: str, domains: tuple[str, ...]) -> bool:
     return any(host == dom or host.endswith(f".{dom}") for dom in domains)
 
 
-def _cookie_header_for_host(cookies: list[dict] | None, hostname: str, now_ts: float) -> str:
+def _cookie_header_for_host(
+    cookies: list[dict] | None,
+    hostname: str,
+    now_ts: float,
+    *,
+    allowed_cookie_domains: tuple[str, ...] = (),
+) -> str:
     if not cookies or not hostname:
         return ""
     pairs = []
@@ -208,11 +240,59 @@ def _cookie_header_for_host(cookies: list[dict] | None, hostname: str, now_ts: f
         expires = entry.get("expires")
         if not domain or not name or value is None:
             continue
+        val_str = str(value)
+        if any(ch in f"{name}{val_str}{domain}" for ch in ("\r", "\n", "\x00")):
+            continue
         if isinstance(expires, (int, float)) and not isinstance(expires, bool) and 0 < expires <= now_ts:
             continue
+        if allowed_cookie_domains and not host_matches_domain(domain, allowed_cookie_domains):
+            continue
         if hostname == domain or hostname.endswith(f".{domain}"):
-            pairs.append(f"{name}={value}")
+            pairs.append(f"{name}={val_str}")
     return "; ".join(pairs)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, *, pinned_targets: dict[str, list[tuple[str, int]]], **kwargs):
+        self._pinned_targets = pinned_targets
+        super().__init__(host, port=port, **kwargs)
+
+    def connect(self):
+        host_key = (self.host or "").strip().lower().rstrip(".")
+        targets = self._pinned_targets.get(host_key)
+        if not targets:
+            raise UnsafeURLError(f"Refused unpinned HTTPS connection to '{self.host}'.")
+
+        last_err: OSError | None = None
+        for ip_addr, family in targets:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            try:
+                sock.connect((ip_addr, self.port))
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                sock.close()
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_targets: dict[str, list[tuple[str, int]]]):
+        super().__init__(context=ssl.create_default_context())
+        self._pinned_targets = pinned_targets
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPSConnection(
+                host,
+                pinned_targets=self._pinned_targets,
+                context=self._context,
+                **kwargs,
+            ),
+            req,
+        )
 
 
 def safe_fetch_url(
@@ -225,20 +305,29 @@ def safe_fetch_url(
     max_bytes: int = MAX_RESPONSE_BYTES,
     allowed_cookie_domains: tuple[str, ...] = (),
 ) -> SafeHTTPResponse:
-    """Fetch an external HTTPS URL while strictly enforcing SSRF checks on every redirect hop."""
-    current_url = validate_public_https_url(url)
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    """Fetch an external HTTPS URL while enforcing pinned-IP SSRF checks on every redirect hop."""
+    pinned_targets: dict[str, list[tuple[str, int]]] = {}
+    current_url, host, targets = _resolve_public_targets(url)
+    pinned_targets[host] = targets
+
+    opener = urllib.request.build_opener(_NoRedirectHandler(), _PinnedHTTPSHandler(pinned_targets))
     redirect_chain: list[str] = [canonicalize_url(current_url)]
     now_ts = timezone.now().timestamp()
 
     for _hop in range(MAX_REDIRECT_HOPS + 1):
-        validate_public_https_url(current_url)
-        host = (urllib.parse.urlsplit(current_url).hostname or "").lower()
+        if _hop > 0:
+            current_url, host, targets = _resolve_public_targets(current_url)
+            pinned_targets[host] = targets
         req_headers = {"User-Agent": "HireFlow-Discovery/1.0"}
         if headers:
             req_headers.update(headers)
         if cookies and (not allowed_cookie_domains or host_matches_domain(host, allowed_cookie_domains)):
-            cookie_hdr = _cookie_header_for_host(cookies, host, now_ts)
+            cookie_hdr = _cookie_header_for_host(
+                cookies,
+                host,
+                now_ts,
+                allowed_cookie_domains=allowed_cookie_domains,
+            )
             if cookie_hdr:
                 req_headers["Cookie"] = cookie_hdr
 

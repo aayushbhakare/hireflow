@@ -17,6 +17,7 @@ from .base import (
 
 GREENHOUSE_HOST_RE = re.compile(r"^(?:boards|job-boards|boards-api)\.greenhouse\.io$", re.IGNORECASE)
 LEVER_HOST_RE = re.compile(r"^(?:jobs|api)(?:\.eu)?\.lever\.co$", re.IGNORECASE)
+COMPANY_PAGE_SIZE = 25
 
 
 class _JSONLDParser(HTMLParser):
@@ -176,7 +177,13 @@ class CompanyCareerConnector(BaseJobConnector):
             if job_id
             else f"https://boards-api.greenhouse.io/v1/boards/{safe_token}/jobs?content=true"
         )
-        resp = safe_fetch_url(url)
+        try:
+            resp = safe_fetch_url(url)
+        except SafeFetchError as exc:
+            if not job_id and exc.category == "response_too_large":
+                resp = safe_fetch_url(f"https://boards-api.greenhouse.io/v1/boards/{safe_token}/jobs")
+            else:
+                raise
         data = json.loads(resp.body.decode("utf-8"))
         items = [data] if job_id else (data.get("jobs") or [])
         jobs: list[RawDiscoveredJob] = []
@@ -202,13 +209,21 @@ class CompanyCareerConnector(BaseJobConnector):
             )
         return jobs
 
-    def _fetch_lever(self, client: str, region: str, *, job_id: str = "") -> list[RawDiscoveredJob]:
+    def _fetch_lever(
+        self,
+        client: str,
+        region: str,
+        *,
+        job_id: str = "",
+        skip: int = 0,
+        limit: int = COMPANY_PAGE_SIZE + 1,
+    ) -> list[RawDiscoveredJob]:
         host = "api.eu.lever.co" if region == "eu" else "api.lever.co"
         safe_client = urllib.parse.quote(client, safe="")
         url = (
             f"https://{host}/v0/postings/{safe_client}/{urllib.parse.quote(job_id, safe='')}?mode=json"
             if job_id
-            else f"https://{host}/v0/postings/{safe_client}?mode=json"
+            else f"https://{host}/v0/postings/{safe_client}?mode=json&skip={max(0, skip)}&limit={max(1, limit)}"
         )
         resp = safe_fetch_url(url)
         data = json.loads(resp.body.decode("utf-8"))
@@ -244,15 +259,26 @@ class CompanyCareerConnector(BaseJobConnector):
             )
         return jobs
 
-    def _fetch_from_url(self, board_url: str) -> list[RawDiscoveredJob]:
+    def _fetch_from_url(
+        self,
+        board_url: str,
+        *,
+        page_num: int = 1,
+        page_size: int = COMPANY_PAGE_SIZE,
+    ) -> tuple[list[RawDiscoveredJob], bool, int | None]:
         validate_public_https_url(board_url)
         provider, slug, region = _detect_board_provider(board_url)
-        if provider == "greenhouse":
-            return self._fetch_greenhouse(slug)
+        start = (max(1, page_num) - 1) * page_size
         if provider == "lever":
-            return self._fetch_lever(slug, region)
-        resp = safe_fetch_url(board_url)
-        return extract_jsonld_job_postings(resp.body.decode("utf-8", errors="replace"), resp.final_url, source_key=self.key)
+            items = self._fetch_lever(slug, region, skip=start, limit=page_size + 1)
+            return items[:page_size], len(items) > page_size, None
+        if provider == "greenhouse":
+            all_items = self._fetch_greenhouse(slug)
+        else:
+            resp = safe_fetch_url(board_url)
+            all_items = extract_jsonld_job_postings(resp.body.decode("utf-8", errors="replace"), resp.final_url, source_key=self.key)
+        end = start + page_size
+        return all_items[start:end], len(all_items) > end, len(all_items)
 
     def discover_jobs(
         self,
@@ -267,12 +293,22 @@ class CompanyCareerConnector(BaseJobConnector):
         if not urls:
             return DiscoveryPage(jobs=[], page=page, warnings=["No company career URLs configured."])
 
+        page_num = max(1, int(cursor) if cursor and str(cursor).isdigit() else page)
         collected: list[RawDiscoveredJob] = []
         warnings: list[str] = []
+        has_next = False
+        total_known = 0
+        all_totals_known = True
+
         for url in urls:
             try:
-                jobs = self._fetch_from_url(url)
-                collected.extend(jobs)
+                page_jobs, board_has_next, board_total = self._fetch_from_url(url, page_num=page_num, page_size=COMPANY_PAGE_SIZE)
+                collected.extend(page_jobs)
+                has_next = has_next or board_has_next
+                if board_total is None:
+                    all_totals_known = False
+                else:
+                    total_known += board_total
             except (UnsafeURLError, SafeFetchError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 warnings.append(f"{url}: {exc}")
 
@@ -285,7 +321,25 @@ class CompanyCareerConnector(BaseJobConnector):
             if filtered:
                 collected = filtered
 
-        return DiscoveryPage(jobs=collected, page=page, has_next=False, total_available=len(collected), warnings=warnings)
+        return DiscoveryPage(
+            jobs=collected,
+            page=page_num,
+            has_next=has_next,
+            next_cursor=str(page_num + 1) if has_next else None,
+            total_available=total_known if all_totals_known else None,
+            warnings=warnings,
+        )
+
+    def get_job_description(self, raw_job: RawDiscoveredJob, *, connection=None) -> str:
+        if (raw_job.description or "").strip():
+            return raw_job.description
+        if raw_job.listing_url:
+            try:
+                detailed = self.get_job_details(raw_job.external_id, raw_job.listing_url, connection=connection)
+                return detailed.description or ""
+            except ConnectorError:
+                return ""
+        return ""
 
     def get_job_details(self, external_id: str, listing_url: str, *, connection=None) -> RawDiscoveredJob:
         try:
@@ -296,7 +350,7 @@ class CompanyCareerConnector(BaseJobConnector):
             elif provider == "lever" and external_id:
                 items = self._fetch_lever(slug, region, job_id=external_id)
             else:
-                items = self._fetch_from_url(listing_url)
+                items, _, _ = self._fetch_from_url(listing_url)
         except SafeFetchError as exc:
             raise TemporarilyUnavailableError(str(exc), code=exc.category) from exc
         except (UnsafeURLError, UnicodeDecodeError, json.JSONDecodeError) as exc:

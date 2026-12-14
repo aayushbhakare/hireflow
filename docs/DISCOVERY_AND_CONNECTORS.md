@@ -16,8 +16,8 @@ Discovery logic lives under `backend/apps/jobs/` and separates source integratio
 | Key | Source | Support Level | Mechanism | Auth | Notes & Limitations |
 |---|---|---|---|---|---|
 | `remotive` | Remotive Remote Jobs | `fully_supported` | Official public JSON API (`remotive.com/api/remote-jobs`) | No | Remote-only roles; client-side cache cooldown caps requests cleanly (`35s` window / max `2 req/min`); upstream API has a ~24h listing delay and preserves Remotive attribution URLs. |
-| `company_portal` | Company Career Portals | `fully_supported` | Greenhouse Board API (`boards-api.greenhouse.io`), Lever Postings API (`api[.eu].lever.co`), and schema.org `JobPosting` JSON-LD | No | Discovers from user-configured public HTTPS URLs (up to 10 URLs in `DiscoverySchedule.source_configs["company_portal"]["urls"]` or `PortalConnection.portal_url`). Private login-gated ATS boards require manual JD analysis. |
-| `naukri` | Naukri | `session_assisted` | Authenticated request using encrypted `PortalConnection` session cookies | Yes | Requires an active, user-authorized encrypted session from `/portals/`. Automatically marks the connection `expired` when missing, expired, unauthorized (`401`/`403`), or blocked by WAF/CAPTCHA. Never bypasses anti-bot checks. Tested with mocked HTTP responses. |
+| `company_portal` | Company Career Portals | `fully_supported` | Greenhouse Board API (`boards-api.greenhouse.io`), Lever Postings API (`api[.eu].lever.co`), and schema.org `JobPosting` JSON-LD | No | Discovers from user-configured public HTTPS URLs (up to 10 URLs in `DiscoverySchedule.source_configs["company_portal"]["urls"]` or `PortalConnection.portal_url`), paginated at 25 listings/page. Large Greenhouse boards fall back from `?content=true` to per-listing detail fetches. Private login-gated ATS boards require manual JD analysis. |
+| `naukri` | Naukri | `session_assisted` | User-assisted browser session health only | Yes | Encrypted browser session health and expiry alerts are retained under `/portals/`. Automated API crawling is disabled because Naukri provides no official public job API and Terms of Service prohibit automated crawling; inspect listings directly in your browser and paste JDs into `/jobs/analyze/`. |
 | `wellfound` | Wellfound | `unsupported` | Manual fallback only | Yes | Strict anti-bot protection and login gating prevent reliable unauthenticated or automated API discovery. |
 | `instahyre` | Instahyre | `unsupported` | Manual fallback only | Yes | No documented public discovery API; login-gated curated portal automation is unsupported. |
 | `linkedin` | LinkedIn | `unsupported` | Manual fallback only | Yes | No open consumer job discovery API; automated scraping violates ToS and hits MFA/CAPTCHA gates. |
@@ -41,7 +41,7 @@ Resolving an application destination validates redirect chains safely without su
 - **3-tier concurrency-safe deduplication (`upsert_normalized_job`)**:
   1. Match existing `JobSourceListing` for `(user, source, external_id)`.
   2. Match existing `JobSourceListing` for `(user, source, canonical_listing_url)`.
-  3. Cross-source match on `CanonicalJob` for `(user, dedup_fingerprint)` (SHA-256 over normalized `company | title | location | description_hash`).
+  3. Cross-source match on `CanonicalJob` for `(user, dedup_fingerprint)` (SHA-256 over normalized `company | title | location | description_hash`), plus near-duplicate description matching (`SequenceMatcher` ratio `>= 0.85` for >=60-char descriptions within identical `(company, title, location)`) to absorb minor repost/portal wording edits while keeping distinct roles and locations separate.
 - When a listing's description changes (`description_hash`), `CanonicalJob.description` is updated and `CanonicalJob.analysis` is cleared so updated descriptions trigger fresh JD analysis.
 
 ## 5. Scheduled Discovery
@@ -80,6 +80,6 @@ Frontend UI: `/jobs/discover/`.
 
 ## 7. Security Controls
 
-- **SSRF & URL validation**: User-supplied company URLs, fetched API/board URLs, and every redirect hop (`MAX_REDIRECT_HOPS = 5`) must pass `validate_public_https_url` (`https` only, credentials forbidden, localhost/loopback/private/link-local/reserved IPs rejected). Response payloads are bounded (`MAX_RESPONSE_BYTES = 2 MB`, `10s` timeout).
-- **Session cookie isolation**: Decrypted `PortalConnection` cookies (e.g. Naukri) are attached only to requests targeting allowed portal hostnames and are stripped if redirected elsewhere; cookies, credentials, and raw `encrypted_session_data` are never returned in API responses or logs.
+- **SSRF & DNS rebinding protection**: User-supplied company URLs, fetched API/board URLs, and every redirect hop (`MAX_REDIRECT_HOPS = 5`) resolve DNS once through `_resolve_public_targets`, reject non-HTTPS/credentials/custom-ports/IPv4&IPv6 private/loopback/link-local/metadata/transition ranges, and connect sockets directly to the validated pinned IP (`_PinnedHTTPSConnection`) while preserving TLS certificate & SNI verification against the original hostname. Response payloads are bounded (`MAX_RESPONSE_BYTES = 2 MB`, `10s` timeout).
+- **Session cookie isolation**: Encrypted portal session cookies reject control characters and non-portal domains during upload and formatting (`_cookie_header_for_host`), and credentials or raw `encrypted_session_data` are never returned in API responses or logs.
 - **No scoring or application submission**: Phase 7 collects, normalizes, and deduplicates factual job data only. Suitability scoring and application submission belong to later phases.

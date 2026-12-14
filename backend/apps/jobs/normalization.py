@@ -1,4 +1,5 @@
 from decimal import Decimal
+from difflib import SequenceMatcher
 import hashlib
 from html import unescape
 from html.parser import HTMLParser
@@ -381,18 +382,42 @@ def _find_matching_source_listing(user, normalized: dict[str, Any]) -> JobSource
     return None
 
 
+def _is_location_compatible(loc_a: str, loc_b: str, *, allow_subset: bool) -> bool:
+    if not loc_a or not loc_b:
+        return True
+    if loc_a == loc_b:
+        return True
+    if not allow_subset:
+        return False
+    tokens_a = set(loc_a.split())
+    tokens_b = set(loc_b.split())
+    return bool(tokens_a and tokens_b and (tokens_a <= tokens_b or tokens_b <= tokens_a))
+
+
+def _are_descriptions_near_duplicate(desc_a: str, desc_b: str) -> bool:
+    a = WHITESPACE_RE.sub(" ", (desc_a or "").strip()).lower()[:4000]
+    b = WHITESPACE_RE.sub(" ", (desc_b or "").strip()).lower()[:4000]
+    if len(a) < 60 or len(b) < 60:
+        return False
+    matcher = SequenceMatcher(None, a, b)
+    return matcher.quick_ratio() >= 0.85 and matcher.ratio() >= 0.85
+
+
 def _find_matching_canonical_job(user, normalized: dict[str, Any]) -> CanonicalJob | None:
     app_url = normalized["application_url"]
     if app_url and normalized["destination_type"] in {
         CanonicalJob.DEST_EXTERNAL_ATS,
         CanonicalJob.DEST_EMPLOYER_CAREER,
     }:
+        is_exact_ats = normalized["destination_type"] == CanonicalJob.DEST_EXTERNAL_ATS
         candidates = CanonicalJob.objects.select_for_update().filter(user=user, application_url=app_url)
         for cand in candidates:
-            # Never merge two distinct locations sharing a generic company career URL.
-            loc_a = cand.normalized_location
-            loc_b = normalized["normalized_location"]
-            if loc_a and loc_b and loc_a != loc_b:
+            # Never merge two distinct locations; allow city/country refinement only on exact ATS posting URLs.
+            if not _is_location_compatible(
+                cand.normalized_location,
+                normalized["normalized_location"],
+                allow_subset=is_exact_ats,
+            ):
                 continue
             if normalized["normalized_title"] and cand.normalized_title and normalized["normalized_title"] == cand.normalized_title:
                 return cand
@@ -401,7 +426,23 @@ def _find_matching_canonical_job(user, normalized: dict[str, Any]) -> CanonicalJ
 
     fp = normalized["dedup_fingerprint"]
     if fp:
-        return CanonicalJob.objects.select_for_update().filter(user=user, dedup_fingerprint=fp).first()
+        exact = CanonicalJob.objects.select_for_update().filter(user=user, dedup_fingerprint=fp).first()
+        if exact is not None:
+            return exact
+
+    norm_company = normalized["normalized_company"]
+    norm_title = normalized["normalized_title"]
+    norm_location = normalized["normalized_location"]
+    if norm_company and norm_title and normalized["description"]:
+        near_candidates = CanonicalJob.objects.select_for_update().filter(
+            user=user,
+            normalized_company=norm_company,
+            normalized_title=norm_title,
+            normalized_location=norm_location,
+        )
+        for cand in near_candidates:
+            if _are_descriptions_near_duplicate(cand.description, normalized["description"]):
+                return cand
     return None
 
 

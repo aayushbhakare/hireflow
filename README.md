@@ -115,7 +115,7 @@ HireFlow/
 
 - **Resume Intelligence (`/resumes/`):** Runs AI analysis on extracted resume text (via Celery and the central `AIService`), separating explicit findings, AI observations, and unverified profile comparison highlights (`matching`, `missing from profile`, `absent from resume`, `conflicts`, `clarifications`).
 - **Job Description Analysis (`/jobs/analyze/`):** Extracts structured requirements from pasted or connector-supplied job descriptions (`mandatory`, `preferred`, `informational`, `unknown`) with supporting evidence quotes, deduplicates repeated descriptions per user, and preserves missing details as `unknown`.
-- **Job Discovery and Connectors (`/jobs/discover/`):** Discovers listings asynchronously from modular sources (`remotive` public API, `company_portal` Greenhouse/Lever/JSON-LD boards, session-assisted `naukri`, plus honest unsupported indicators for `wellfound`, `instahyre`, `linkedin`, and `indeed`), deduplicates jobs across portals, preserves missing fields as unknown, and tracks discovery sources separately from resolved application destinations. See [docs/DISCOVERY_AND_CONNECTORS.md](docs/DISCOVERY_AND_CONNECTORS.md).
+- **Job Discovery and Connectors (`/jobs/discover/`):** Discovers listings asynchronously from modular sources (`remotive` public API and `company_portal` Greenhouse/Lever/JSON-LD boards, plus user-assisted session status for `naukri` and honest unsupported indicators for `wellfound`, `instahyre`, `linkedin`, and `indeed`), deduplicates jobs across portals, preserves missing fields as unknown, and tracks discovery sources separately from resolved application destinations. See [docs/DISCOVERY_AND_CONNECTORS.md](docs/DISCOVERY_AND_CONNECTORS.md).
 
 ## Troubleshooting
 

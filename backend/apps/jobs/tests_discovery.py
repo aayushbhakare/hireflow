@@ -4,7 +4,7 @@ import io
 import json
 import socket
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import urllib.error
 
 from celery.exceptions import SoftTimeLimitExceeded
@@ -43,6 +43,7 @@ from .network import (
     SafeFetchError,
     SafeHTTPResponse,
     UnsafeURLError,
+    _cookie_header_for_host,
     safe_fetch_url,
     validate_public_https_url,
 )
@@ -79,9 +80,24 @@ class NetworkAndSSRFSecurityTests(APITestCase):
             "http://example.com/jobs",
             "https://localhost/admin",
             "https://127.0.0.1/api",
+            "https://0.0.0.0/internal",
             "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/metadata",
             "https://10.0.0.5/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://192.0.2.1/test",
+            "https://[::]/jobs",
             "https://[::1]/jobs",
+            "https://[fe80::1]/jobs",
+            "https://[fe80::1%25en0]/jobs",
+            "https://[fc00::1]/internal",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://[::ffff:127.0.0.1]/admin",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[2002:7f00:1::]/admin",
+            "https://[2001::1]/teredo",
+            "https://[64:ff9b::127.0.0.1]/nat64",
             "https://user:pass@boards.greenhouse.io/acme",
             "https://boards.greenhouse.io:8443/acme",
             "https://metadata.google.internal/computeMetadata/v1/",
@@ -90,8 +106,12 @@ class NetworkAndSSRFSecurityTests(APITestCase):
             with self.assertRaises(UnsafeURLError, msg=f"Should reject {bad}"):
                 validate_public_https_url(bad)
 
-        # DNS resolving to private/loopback IP rejected
-        with patch("apps.jobs.network.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]):
+        # Mixed public + private DNS response rejected cleanly
+        mixed_dns = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+        with patch("apps.jobs.network.socket.getaddrinfo", return_value=mixed_dns):
             with self.assertRaises(UnsafeURLError):
                 validate_public_https_url("https://rebind-attack.example/jobs")
 
@@ -137,6 +157,81 @@ class NetworkAndSSRFSecurityTests(APITestCase):
         self.assertEqual(resp.final_url, "https://careers.employer.example/jobs/42")
         self.assertIn("SECRET_SESSION", seen_cookies[0][1])
         self.assertIsNone(seen_cookies[1][1])
+
+        # Redirect to hostname resolving to IPv6 cloud metadata blocked before connecting to hop 2
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            if "rebind-hop" in host:
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fd00:ec2::254", 443, 0, 0))]
+            return _public_getaddrinfo(host, port)
+
+        hop_redirect = urllib.error.HTTPError(
+            "https://public.example/go",
+            302,
+            "Found",
+            {"Location": "https://rebind-hop.example/latest/meta-data/"},
+            io.BytesIO(b""),
+        )
+        with (
+            patch("apps.jobs.network.socket.getaddrinfo", side_effect=fake_getaddrinfo),
+            patch("urllib.request.OpenerDirector.open", side_effect=hop_redirect),
+        ):
+            with self.assertRaises(UnsafeURLError):
+                safe_fetch_url("https://public.example/go")
+
+    def test_dns_rebinding_pinned_ip_prevents_second_lookup_and_cookie_injection(self):
+        # Even if attacker's DNS flips to 127.0.0.1 on a subsequent query, connection pins the initially validated IP.
+        dns_calls = []
+
+        def flaky_dns(host, port, *args, **kwargs):
+            dns_calls.append(host)
+            if len(dns_calls) == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+        raw_http = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"ok\":123}"
+
+        class FakeSSLSock:
+            def __init__(self):
+                self._buf = io.BytesIO(raw_http)
+
+            def makefile(self, mode="r", *args, **kwargs):
+                return self._buf if "r" in mode else io.BytesIO()
+
+            def sendall(self, data):
+                return None
+
+            def close(self):
+                return None
+
+        raw_sock = MagicMock()
+        ssl_sock = FakeSSLSock()
+        mock_ctx = MagicMock()
+        mock_ctx.wrap_socket.return_value = ssl_sock
+
+        with (
+            patch("apps.jobs.network.socket.getaddrinfo", side_effect=flaky_dns),
+            patch("apps.jobs.network.socket.socket", return_value=raw_sock),
+            patch("apps.jobs.network.ssl.create_default_context", return_value=mock_ctx),
+        ):
+            resp = safe_fetch_url("https://rebind.example/jobs")
+
+        # Initial validation and per-hop check resolve only before connecting, never a rebind lookup inside http.client.
+        raw_sock.connect.assert_called_once_with(("93.184.216.34", 443))
+        mock_ctx.wrap_socket.assert_called_once_with(raw_sock, server_hostname="rebind.example")
+        self.assertEqual(resp.body, b'{"ok":123}')
+
+        # Cookie formatter rejects control chars and unrelated domains
+        hdr = _cookie_header_for_host(
+            [
+                {"name": "nk_sid", "value": "ok-tok", "domain": ".naukri.com"},
+                {"name": "bad", "value": "val\r\nX-Injected: 1", "domain": ".naukri.com"},
+                {"name": "foreign", "value": "leak", "domain": ".evil.example"},
+            ],
+            "www.naukri.com",
+            now_ts=1.0,
+            allowed_cookie_domains=("naukri.com",),
+        )
+        self.assertEqual(hdr, "nk_sid=ok-tok")
 
 
 class NormalizationAndDeduplicationTests(APITestCase):
@@ -271,6 +366,91 @@ class NormalizationAndDeduplicationTests(APITestCase):
         self.assertEqual(action6, "updated")
         self.assertEqual(job6.id, job1.id)
         self.assertTrue(needs_ai)
+        self.assertEqual(CanonicalJob.objects.filter(user=self.user).count(), 3)
+
+    def test_deduplication_near_duplicate_reposts_ats_location_refinement_and_genuine_separation(self):
+        base_desc = (
+            "We are hiring a Platform Backend Engineer to build resilient Python, Django, "
+            "PostgreSQL, and Redis microservices supporting high-throughput job workflows."
+        )
+        first = RawDiscoveredJob(
+            source="remotive",
+            external_id="rem-a1",
+            title="Platform Backend Engineer",
+            company_name="CloudScale",
+            location="Bengaluru",
+            listing_url="https://remotive.com/jobs/a1",
+            application_url="https://boards.greenhouse.io/cloudscale/jobs/701",
+            description=base_desc,
+        )
+        action1, job1, _ = upsert_normalized_job(self.user, first)
+        self.assertEqual(action1, "created")
+
+        # 1. Cross-source duplicate with fuller city/country string pointing to same Greenhouse posting merges & preserves both sightings
+        second_source = RawDiscoveredJob(
+            source="company_portal",
+            external_id="701",
+            title="Platform Backend Engineer",
+            company_name="CloudScale",
+            location="Bengaluru, India",
+            listing_url="https://boards.greenhouse.io/cloudscale/jobs/701",
+            application_url="https://boards.greenhouse.io/cloudscale/jobs/701",
+            description=base_desc,
+        )
+        action2, job2, _ = upsert_normalized_job(self.user, second_source)
+        self.assertEqual(action2, "duplicate")
+        self.assertEqual(job2.id, job1.id)
+        self.assertEqual(job1.source_listings.count(), 2)
+
+        # 2. Repost with changed external_id + minor description edit merges cleanly and preserves sighting
+        repost_edit = RawDiscoveredJob(
+            source="remotive",
+            external_id="rem-a2",
+            title="Platform Backend Engineer",
+            company_name="CloudScale",
+            location="Bengaluru",
+            listing_url="https://remotive.com/jobs/a2",
+            application_url="https://remotive.com/jobs/a2",
+            description=base_desc + " Equal opportunity workplace.",
+        )
+        action3, job3, needs_ai = upsert_normalized_job(self.user, repost_edit)
+        self.assertEqual(action3, "updated")
+        self.assertEqual(job3.id, job1.id)
+        self.assertTrue(needs_ai)
+        self.assertEqual(job1.source_listings.count(), 3)
+
+        # 3. Identical title, company, and location for genuinely different team/stack stays separate
+        different_role = RawDiscoveredJob(
+            source="remotive",
+            external_id="rem-a3",
+            title="Platform Backend Engineer",
+            company_name="CloudScale",
+            location="Bengaluru",
+            listing_url="https://remotive.com/jobs/a3",
+            application_url="https://remotive.com/jobs/a3",
+            description=(
+                "Lead iOS and macOS client runtime engineering in Swift, Metal, and CoreData "
+                "building offline-first desktop developer productivity applications."
+            ),
+        )
+        action4, job4, _ = upsert_normalized_job(self.user, different_role)
+        self.assertEqual(action4, "created")
+        self.assertNotEqual(job4.id, job1.id)
+
+        # 4. Same title/company/description at a DIFFERENT location stays distinct
+        diff_city = RawDiscoveredJob(
+            source="company_portal",
+            external_id="gh-702",
+            title="Platform Backend Engineer",
+            company_name="CloudScale",
+            location="Hyderabad",
+            listing_url="https://boards.greenhouse.io/cloudscale/jobs/702",
+            application_url="https://boards.greenhouse.io/cloudscale/jobs/702",
+            description=base_desc,
+        )
+        action5, job5, _ = upsert_normalized_job(self.user, diff_city)
+        self.assertEqual(action5, "created")
+        self.assertNotEqual(job5.id, job1.id)
         self.assertEqual(CanonicalJob.objects.filter(user=self.user).count(), 3)
 
 
@@ -494,40 +674,69 @@ class ConnectorAndDiscoveryAPITests(APITestCase):
     def test_naukri_session_expiry_marks_portal_and_isolates_failure(self):
         fernet_key = Fernet.generate_key().decode("utf-8")
         with override_settings(PORTAL_ENCRYPTION_KEY=fernet_key):
+            self.client.force_authenticate(user=self.user_a)
             conn = PortalConnection.objects.create(
                 user=self.user_a,
                 portal="naukri",
                 status=PortalConnection.STATUS_CONNECTED,
-                encrypted_session_data=encrypt_session_payload(
-                    {
-                        "cookies": [
-                            {"name": "nk_sid", "value": "secret-tok", "domain": ".naukri.com", "expires": int(time.time()) + 3600}
-                        ],
-                        "origins": [],
-                    }
-                ),
             )
-            self.client.force_authenticate(user=self.user_a)
-            with patch("apps.jobs.tasks.run_source_discovery_task.delay"), self.captureOnCommitCallbacks(execute=True):
-                run_id = self.client.post(reverse("discovery-runs"), {"sources": ["naukri"]}, format="json").json()["id"]
-            sr = DiscoverySourceResult.objects.get(run_id=run_id, source="naukri")
 
-            with patch(
-                "apps.jobs.connectors.naukri.safe_fetch_url",
-                side_effect=SafeFetchError("HTTP 401", category="access_denied", status_code=401),
-            ):
-                outcome = run_source_discovery_task(str(sr.id))
+            # Reject control characters (header injection) and non-portal cookie domains during upload
+            bad_ctrl = self.client.post(
+                reverse("portal-session", args=[conn.id]),
+                {"cookies": [{"name": "sid", "value": "x\r\ny", "domain": ".naukri.com"}]},
+                format="json",
+            )
+            self.assertEqual(bad_ctrl.status_code, status.HTTP_400_BAD_REQUEST)
+            bad_dom = self.client.post(
+                reverse("portal-session", args=[conn.id]),
+                {"cookies": [{"name": "sid", "value": "x", "domain": ".unrelated.example"}]},
+                format="json",
+            )
+            self.assertEqual(bad_dom.status_code, status.HTTP_400_BAD_REQUEST)
 
-            self.assertEqual(outcome, DiscoverySourceResult.STATUS_SESSION_EXPIRED)
+            # Store valid encrypted session cleanly; expires checks and ciphertext remain backend-only
+            conn.encrypted_session_data = encrypt_session_payload(
+                {
+                    "cookies": [
+                        {"name": "nk_sid", "value": "secret-tok", "domain": ".naukri.com", "expires": int(time.time()) + 3600}
+                    ],
+                    "origins": [],
+                }
+            )
+            conn.status = PortalConnection.STATUS_CONNECTED
+            conn.save(update_fields=["encrypted_session_data", "status", "updated_at"])
+
+            catalog_ok = self.client.get(reverse("discovery-connectors")).json()
+            self.assertNotIn("secret-tok", json.dumps(catalog_ok))
+            naukri_cap = next(c for c in catalog_ok["connectors"] if c["key"] == "naukri")
+            self.assertEqual(naukri_cap["support_level"], "session_assisted")
+            self.assertFalse(naukri_cap["automated_discovery"])
+            self.assertEqual(naukri_cap["connection_state"], "connected")
+
+            # Expired stored session is detected safely in validate_connection & alerts user without scraping Naukri
+            conn.encrypted_session_data = encrypt_session_payload(
+                {
+                    "cookies": [{"name": "nk_sid", "value": "secret-tok", "domain": ".naukri.com", "expires": 1000}],
+                    "origins": [],
+                }
+            )
+            conn.save(update_fields=["encrypted_session_data", "updated_at"])
+
+            catalog_expired = self.client.get(reverse("discovery-connectors")).json()
+            self.assertTrue(any(a["portal"] == "naukri" for a in catalog_expired["reconnection_alerts"]))
+            self.assertNotIn("secret-tok", json.dumps(catalog_expired))
             conn.refresh_from_db()
             self.assertEqual(conn.status, PortalConnection.STATUS_EXPIRED)
             self.assertIsNone(conn.last_verified_at)
 
-            catalog_res = self.client.get(reverse("discovery-connectors")).json()
-            self.assertTrue(any(a["portal"] == "naukri" for a in catalog_res["reconnection_alerts"]))
-            self.assertNotIn("secret-tok", json.dumps(catalog_res))
+            # Automated crawling is honestly unsupported per portal ToS and isolates cleanly
+            with patch("apps.jobs.tasks.run_source_discovery_task.delay"), self.captureOnCommitCallbacks(execute=True):
+                run_id = self.client.post(reverse("discovery-runs"), {"sources": ["naukri"]}, format="json").json()["id"]
+            sr = DiscoverySourceResult.objects.get(run_id=run_id, source="naukri")
+            outcome = run_source_discovery_task(str(sr.id))
+            self.assertEqual(outcome, DiscoverySourceResult.STATUS_UNSUPPORTED)
 
-            # Expired session blocks refresh cleanly with 409
             naukri_job = CanonicalJob.objects.create(
                 user=self.user_a,
                 title="Java Dev",
@@ -542,7 +751,48 @@ class ConnectorAndDiscoveryAPITests(APITestCase):
                 listing_url="https://www.naukri.com/job-listings-1",
                 canonical_listing_url="https://www.naukri.com/job-listings-1",
             )
-            self.assertEqual(self.client.post(reverse("discovered-job-refresh", args=[naukri_job.id])).status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(self.client.post(reverse("discovered-job-refresh", args=[naukri_job.id])).status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_company_portal_pagination_and_large_greenhouse_fallback(self):
+        board_jobs = [
+            {
+                "id": i,
+                "title": f"Backend Engineer {i}",
+                "location": {"name": "Remote"},
+                "absolute_url": f"https://boards.greenhouse.io/bigco/jobs/{i}",
+                "content": f"<p>Build Python APIs #{i}</p>",
+            }
+            for i in range(1, 31)
+        ]
+
+        def fake_fetch(url, **kwargs):
+            if "content=true" in url:
+                raise SafeFetchError("Too big", category="response_too_large", url=url)
+            if url.endswith("/jobs"):
+                slim = [{k: v for k, v in j.items() if k != "content"} for j in board_jobs]
+                return SafeHTTPResponse(url=url, final_url=url, status_code=200, headers={}, body=json.dumps({"jobs": slim}).encode("utf-8"))
+            job_id = int(url.rsplit("/", 1)[-1])
+            return SafeHTTPResponse(url=url, final_url=url, status_code=200, headers={}, body=json.dumps(board_jobs[job_id - 1]).encode("utf-8"))
+
+        connector = get_connector("company_portal")
+        with (
+            patch("apps.jobs.connectors.company_portal.validate_public_https_url", side_effect=lambda u: u),
+            patch("apps.jobs.connectors.company_portal.safe_fetch_url", side_effect=fake_fetch),
+        ):
+            p1 = connector.discover_jobs({}, config={"urls": ["https://boards.greenhouse.io/bigco"]}, page=1)
+            self.assertEqual(len(p1.jobs), 25)
+            self.assertTrue(p1.has_next)
+            self.assertEqual(p1.next_cursor, "2")
+            self.assertEqual(p1.total_available, 30)
+
+            p2 = connector.discover_jobs({}, config={"urls": ["https://boards.greenhouse.io/bigco"]}, page=2, cursor=p1.next_cursor)
+            self.assertEqual(len(p2.jobs), 5)
+            self.assertFalse(p2.has_next)
+            self.assertIsNone(p2.next_cursor)
+
+            # Empty summary description hydrates individually on demand
+            desc = connector.get_job_description(p1.jobs[0])
+            self.assertIn("Build Python APIs #1", desc)
 
     def test_schedule_validation_pause_resume_and_retry_timeout_behavior(self):
         self.client.force_authenticate(user=self.user_a)

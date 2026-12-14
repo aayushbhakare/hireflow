@@ -10,14 +10,14 @@ PORTAL_CATALOG = (
         "capabilities": {
             "official_api": False,
             "session_management": True,
-            "job_discovery": True,
+            "job_discovery": False,
             "direct_apply": False,
             "per_application_resume_selection": False,
             "requires_human_intervention": True,
         },
         "notes": (
-            "Uses isolated user-assisted browser session. No public consumer API; "
-            "session-assisted job discovery stops immediately if session expires or OTP/CAPTCHA appears."
+            "Retains encrypted user-assisted browser session health checks only. "
+            "No official public API and Terms of Service restrict automated crawling; use manual JD analysis for Naukri listings."
         ),
     },
     {

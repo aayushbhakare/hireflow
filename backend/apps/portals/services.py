@@ -54,6 +54,8 @@ def validate_session_bundle(portal_key: str, payload: dict) -> datetime | None:
         domain = str(cookie.get("domain") or "").strip()
         if not name or value is None or not domain:
             raise ValidationError({"cookies": "Each cookie requires 'name', 'value', and 'domain'."})
+        if any(ch in f"{name}{value}{domain}" for ch in ("\r", "\n", "\x00")):
+            raise ValidationError({"cookies": "Cookie fields contain invalid control characters."})
         if _domain_matches(domain, allowed_domains):
             domain_matched = True
 

@@ -85,7 +85,8 @@
         input.checked = false;
       }
       label.appendChild(input);
-      label.appendChild(document.createTextNode(conn.automated_discovery ? conn.name : `${conn.name} (Unsupported)`));
+      const suffix = conn.support_level === "session_assisted" ? " (User-assisted)" : " (Unsupported)";
+      label.appendChild(document.createTextNode(conn.automated_discovery ? conn.name : `${conn.name}${suffix}`));
       sourceGroupEl.appendChild(label);
     });
   }
