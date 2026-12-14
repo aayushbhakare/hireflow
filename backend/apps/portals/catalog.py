@@ -10,14 +10,14 @@ PORTAL_CATALOG = (
         "capabilities": {
             "official_api": False,
             "session_management": True,
-            "job_discovery": False,
+            "job_discovery": True,
             "direct_apply": False,
             "per_application_resume_selection": False,
             "requires_human_intervention": True,
         },
         "notes": (
-            "Uses isolated user-assisted browser login. No public consumer API; "
-            "OTP/CAPTCHA intervention requires user action. Discovery and submission connectors belong to later phases."
+            "Uses isolated user-assisted browser session. No public consumer API; "
+            "session-assisted job discovery stops immediately if session expires or OTP/CAPTCHA appears."
         ),
     },
     {
@@ -110,19 +110,19 @@ PORTAL_CATALOG = (
         "website_url": "",
         "allowed_domains": (),
         "auth_method": "external_portal",
-        "integration_status": "user_assisted_placeholder",
+        "integration_status": "assisted_session_ready",
         "supports_custom_url": True,
         "capabilities": {
-            "official_api": False,
+            "official_api": True,
             "session_management": True,
-            "job_discovery": False,
+            "job_discovery": True,
             "direct_apply": False,
             "per_application_resume_selection": False,
-            "requires_human_intervention": True,
+            "requires_human_intervention": False,
         },
         "notes": (
-            "Direct company ATS career pages. Stores optional portal URL, label, and default resume preference; "
-            "individual ATS integrations are introduced in later phases."
+            "Company career portals and ATS boards. Automated discovery supports public Greenhouse/Lever APIs "
+            "and public HTTPS career pages exposing schema.org JobPosting JSON-LD."
         ),
     },
 )
