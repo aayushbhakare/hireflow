@@ -1,13 +1,14 @@
+from datetime import timedelta
 import logging
 
 from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.utils import timezone
 
 from apps.ai.types import AIServiceError, safe_ai_error_message
 
-from .analyzer import JobDescriptionInputError, run_job_description_analysis
+from .analyzer import JobDescriptionInputError, STALE_JOB_TASK_SECONDS, run_job_description_analysis
 from .models import JobDescriptionAnalysis
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ def _mark_job_analysis_failed(analysis_id: str, reason: str) -> None:
     time_limit=60,
 )
 def analyze_job_description_task(self, analysis_id: str, force: bool = False) -> str:
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_JOB_TASK_SECONDS)
     with transaction.atomic():
         analysis = (
             JobDescriptionAnalysis.objects.select_for_update(of=("self",))
@@ -39,7 +41,7 @@ def analyze_job_description_task(self, analysis_id: str, force: bool = False) ->
         )
         if analysis is None:
             return "missing"
-        if analysis.status == JobDescriptionAnalysis.STATUS_PROCESSING:
+        if analysis.status == JobDescriptionAnalysis.STATUS_PROCESSING and analysis.updated_at >= stale_cutoff:
             return "skipped"
         if analysis.status == JobDescriptionAnalysis.STATUS_COMPLETED and not force:
             return "skipped"
@@ -60,6 +62,16 @@ def analyze_job_description_task(self, analysis_id: str, force: bool = False) ->
     except AIServiceError as exc:
         logger.warning("Job analysis AI failure for analysis_id=%s category=%s", analysis_id, exc.category)
         _mark_job_analysis_failed(analysis_id, safe_ai_error_message(exc))
+        return "failed"
+    except OperationalError as exc:
+        logger.warning("Transient database error during job analysis analysis_id=%s", analysis_id)
+        if self.request.retries < self.max_retries:
+            JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(
+                status=JobDescriptionAnalysis.STATUS_PENDING,
+                updated_at=timezone.now(),
+            )
+            raise self.retry(exc=exc)
+        _mark_job_analysis_failed(analysis_id, "Database error while analyzing job description.")
         return "failed"
     except Exception:
         logger.exception("Unexpected error during job analysis analysis_id=%s", analysis_id)
@@ -87,7 +99,12 @@ def analyze_job_description_task(self, analysis_id: str, force: bool = False) ->
     if not analysis.company_hint and inferred_company:
         update_fields["company_hint"] = inferred_company
 
-    JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(**update_fields)
+    try:
+        JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(**update_fields)
+    except Exception:
+        logger.exception("Failed saving job analysis result analysis_id=%s", analysis_id)
+        _mark_job_analysis_failed(analysis_id, "Failed to save job description analysis result.")
+        return "failed"
     return "completed"
 
 

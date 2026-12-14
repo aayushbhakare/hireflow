@@ -278,6 +278,15 @@
       return;
     }
 
+    if (data.evidence_warnings && data.evidence_warnings.length) {
+      detailStatusBox.appendChild(
+        el("div", {
+          className: "banner banner--warning",
+          textContent: `Evidence verification scrubbed ${data.evidence_warnings.length} unsupported quotation(s): ${data.evidence_warnings.map((w) => w.item).join(", ")}.`,
+        })
+      );
+    }
+
     const salary = jobInfo.salary_range || {};
     const empType = jobInfo.employment_type || {};
     const workMode = jobInfo.work_arrangement || {};

@@ -1,9 +1,12 @@
+import copy
 import re
+from dataclasses import replace
 from typing import Any
 
 from apps.ai.prompts import PromptTemplate, register_prompt
 from apps.ai.service import AIService
 from apps.ai.types import AIResponse
+from apps.ai.validation import verify_and_scrub_evidence
 from apps.candidates.models import CandidateProfile
 
 from .models import ResumeExtraction, ResumeIntelligence, sha256_text
@@ -316,6 +319,16 @@ def redact_resume_pii(raw_text: str, extraction: ResumeExtraction | None = None)
     return redacted
 
 
+RESUME_PRUNABLE_EVIDENCE_KEYS = {
+    "programming_languages",
+    "frameworks_libraries",
+    "databases",
+    "tools_technologies",
+    "other_skills",
+    "certifications",
+}
+
+
 def run_resume_intelligence(intelligence: ResumeIntelligence) -> tuple[AIResponse, str]:
     extraction = getattr(intelligence.resume, "extraction", None)
     raw_text = (extraction.raw_text or "").strip() if extraction else ""
@@ -330,7 +343,29 @@ def run_resume_intelligence(intelligence: ResumeIntelligence) -> tuple[AIRespons
         inputs={"resume_text": sanitized_text},
         user=intelligence.resume.user,
     )
-    return response, content_hash
+    cleaned_data = copy.deepcopy(response.data)
+    warnings = verify_and_scrub_evidence(
+        cleaned_data,
+        sanitized_text,
+        prunable_list_keys=RESUME_PRUNABLE_EVIDENCE_KEYS,
+    )
+    if warnings:
+        existing_conf = list(cleaned_data.get("confirmation_needed") or [])
+        seen = {(c.get("item"), c.get("section")) for c in existing_conf if isinstance(c, dict)}
+        for w in warnings:
+            key = (w["item"], w["path"] or "evidence")
+            if key not in seen:
+                existing_conf.append(
+                    {
+                        "item": w["item"],
+                        "section": w["path"] or "evidence",
+                        "reason": w["reason"],
+                    }
+                )
+                seen.add(key)
+        cleaned_data["confirmation_needed"] = existing_conf
+        cleaned_data["evidence_warnings"] = warnings
+    return replace(response, data=cleaned_data), content_hash
 
 
 def _norm(value: str) -> str:

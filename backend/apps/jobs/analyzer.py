@@ -1,13 +1,18 @@
+import copy
 import hashlib
 import re
+from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.utils import timezone
 
 from apps.ai.prompts import PromptTemplate, assert_safe_inputs, register_prompt
 from apps.ai.service import AIService
 from apps.ai.types import AIPermanentError, AIResponse
+from apps.ai.validation import verify_and_scrub_evidence
 
 from .models import JobDescriptionAnalysis
 
@@ -15,6 +20,7 @@ JD_ANALYSIS_PROMPT_NAME = "job_description_analysis"
 JD_ANALYSIS_PROMPT_VERSION = "v1"
 MIN_JD_CHARS = 30
 MAX_JD_CHARS = 25_000
+STALE_JOB_TASK_SECONDS = 120
 
 CLASSIFICATION_CHOICES = ["mandatory", "preferred", "informational", "unknown"]
 User = get_user_model()
@@ -328,6 +334,7 @@ def request_job_analysis(
     desc_hash = hash_job_description(cleaned)
     clean_title = (title_hint or "").strip()[:160]
     clean_company = (company_hint or "").strip()[:160]
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_JOB_TASK_SECONDS)
 
     with transaction.atomic():
         User.objects.select_for_update().get(pk=user.pk)
@@ -337,7 +344,11 @@ def request_job_analysis(
             .first()
         )
         if existing is not None:
-            if existing.status in {JobDescriptionAnalysis.STATUS_PENDING, JobDescriptionAnalysis.STATUS_PROCESSING}:
+            is_active = (
+                existing.status in {JobDescriptionAnalysis.STATUS_PENDING, JobDescriptionAnalysis.STATUS_PROCESSING}
+                and existing.updated_at >= stale_cutoff
+            )
+            if is_active:
                 return existing, False
             if existing.status == JobDescriptionAnalysis.STATUS_COMPLETED and not refresh:
                 return existing, False
@@ -351,23 +362,48 @@ def request_job_analysis(
             existing.save(update_fields=["status", "error_message", "title_hint", "company_hint", "updated_at"])
             return existing, True
 
-        analysis = JobDescriptionAnalysis.objects.create(
-            user=user,
-            source_type=source_type,
-            title_hint=clean_title,
-            company_hint=clean_company,
-            raw_description=cleaned,
-            description_hash=desc_hash,
-            status=JobDescriptionAnalysis.STATUS_PENDING,
-        )
-        return analysis, True
+        try:
+            with transaction.atomic():
+                analysis = JobDescriptionAnalysis.objects.create(
+                    user=user,
+                    source_type=source_type,
+                    title_hint=clean_title,
+                    company_hint=clean_company,
+                    raw_description=cleaned,
+                    description_hash=desc_hash,
+                    status=JobDescriptionAnalysis.STATUS_PENDING,
+                )
+            return analysis, True
+        except IntegrityError:
+            existing = JobDescriptionAnalysis.objects.get(user=user, description_hash=desc_hash)
+            return existing, False
+
+
+JD_PRUNABLE_EVIDENCE_KEYS = {
+    "programming_languages",
+    "frameworks",
+    "databases",
+    "tools",
+    "required_skills",
+    "preferred_skills",
+    "certifications",
+}
 
 
 def run_job_description_analysis(analysis: JobDescriptionAnalysis) -> AIResponse:
     cleaned = validate_job_description_text(analysis.raw_description)
-    return AIService().execute(
+    response = AIService().execute(
         prompt_name=JD_ANALYSIS_PROMPT_NAME,
         prompt_version=JD_ANALYSIS_PROMPT_VERSION,
         inputs={"job_description": cleaned},
         user=analysis.user,
     )
+    cleaned_data = copy.deepcopy(response.data)
+    warnings = verify_and_scrub_evidence(
+        cleaned_data,
+        cleaned,
+        prunable_list_keys=JD_PRUNABLE_EVIDENCE_KEYS,
+    )
+    if warnings:
+        cleaned_data["evidence_warnings"] = warnings
+    return replace(response, data=cleaned_data)

@@ -182,7 +182,9 @@
 
       if (resume.processing_status === "completed") {
         actions.appendChild(makeButton("Review & Confirm", "btn-primary", () => openReview(resume)));
-        if (resume.intelligence_status === "completed") {
+        if (resume.intelligence_status === "stale" || resume.intelligence_stale) {
+          actions.appendChild(makeButton("Re-analyze (Stale)", "btn-secondary", () => startAnalysis(resume, { refresh: true })));
+        } else if (resume.intelligence_status === "completed") {
           actions.appendChild(makeButton("View AI Analysis", "btn-secondary", () => openAnalysis(resume)));
         } else if (["pending", "processing"].includes(resume.intelligence_status)) {
           actions.appendChild(makeButton("AI Analyzing...", "btn-secondary", () => openAnalysis(resume)));
@@ -633,6 +635,18 @@
       return;
     }
 
+    if (intel.status === "stale" || intel.is_stale) {
+      analysisStatusBox.appendChild(
+        el("div", {
+          className: "banner banner--warning",
+          textContent:
+            intel.error_message ||
+            "Previous resume analysis was invalidated because resume content changed. Click Refresh Analysis to run current analysis.",
+        })
+      );
+      return;
+    }
+
     const data = intel.analysis_data || {};
     const explicit = data.explicit_findings || {};
     const obs = data.ai_observations || {};
@@ -645,6 +659,14 @@
           "AI observations and extracted insights never auto-edit your verified Candidate Profile. Confirm verified changes via Review & Confirm.",
       })
     );
+    if (data.evidence_warnings && data.evidence_warnings.length) {
+      analysisStatusBox.appendChild(
+        el("div", {
+          className: "banner banner--info",
+          textContent: `Evidence verification scrubbed ${data.evidence_warnings.length} unsupported quotation(s): ${data.evidence_warnings.map((w) => w.item).join(", ")}.`,
+        })
+      );
+    }
 
     const obsGrid = el("div", { className: "analysis-grid" });
     obsGrid.appendChild(

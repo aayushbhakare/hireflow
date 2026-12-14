@@ -1,9 +1,11 @@
+from datetime import timedelta
 import logging
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
@@ -11,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .intelligence import MIN_RESUME_ANALYSIS_CHARS
-from .models import Resume, ResumeExtraction, ResumeIntelligence
+from .models import Resume, ResumeIntelligence
 from .profile_sync import confirm_resume_to_profile
 from .serializers import (
     ResumeAnalysisStartSerializer,
@@ -25,7 +27,7 @@ from .serializers import (
     ResumeUploadSerializer,
 )
 from .storage import ResumeStorageError, build_storage_key, get_resume_storage
-from .tasks import enqueue_resume_analysis, enqueue_resume_processing
+from .tasks import STALE_TASK_SECONDS, enqueue_resume_analysis, enqueue_resume_processing
 from .validators import ALLOWED_MIME_TYPES
 
 logger = logging.getLogger(__name__)
@@ -204,11 +206,13 @@ class ResumeRetryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, resume_id):
+        stale_cutoff = timezone.now() - timedelta(seconds=STALE_TASK_SECONDS)
         with transaction.atomic():
             resume = get_object_or_404(Resume.objects.select_for_update(), pk=resume_id, user=request.user)
-            if resume.processing_status not in {Resume.STATUS_FAILED, Resume.STATUS_UPLOADED}:
+            is_stuck = resume.processing_status in {Resume.STATUS_PENDING, Resume.STATUS_PROCESSING} and resume.updated_at < stale_cutoff
+            if resume.processing_status not in {Resume.STATUS_FAILED, Resume.STATUS_UPLOADED} and not is_stuck:
                 return Response(
-                    {"detail": "Only failed or unqueued resumes can be reprocessed."},
+                    {"detail": "Only failed, unqueued, or timed-out resumes can be reprocessed."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             resume.processing_status = Resume.STATUS_PENDING
@@ -273,8 +277,13 @@ class ResumeAnalysisView(APIView):
                 )
 
             intelligence = ResumeIntelligence.objects.select_for_update().filter(resume=resume).first()
+            stale_cutoff = timezone.now() - timedelta(seconds=STALE_TASK_SECONDS)
             if intelligence is not None:
-                if intelligence.status in {ResumeIntelligence.STATUS_PENDING, ResumeIntelligence.STATUS_PROCESSING}:
+                is_active = (
+                    intelligence.status in {ResumeIntelligence.STATUS_PENDING, ResumeIntelligence.STATUS_PROCESSING}
+                    and intelligence.updated_at >= stale_cutoff
+                )
+                if is_active:
                     return Response(ResumeIntelligenceSerializer(intelligence).data, status=status.HTTP_202_ACCEPTED)
                 if (
                     intelligence.status == ResumeIntelligence.STATUS_COMPLETED

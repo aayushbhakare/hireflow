@@ -1,3 +1,4 @@
+from datetime import timedelta
 import io
 import json
 import tempfile
@@ -10,9 +11,10 @@ import pymupdf
 from celery.exceptions import SoftTimeLimitExceeded
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import DatabaseError
+from django.db import DatabaseError, OperationalError
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITestCase
@@ -900,6 +902,9 @@ class ResumeIntelligenceTests(APITestCase):
 
         stale_get = self.client.get(analysis_url)
         self.assertTrue(stale_get.json()["is_stale"])
+        self.assertEqual(stale_get.json()["status"], ResumeIntelligence.STATUS_STALE)
+        self.assertEqual(stale_get.json()["analysis_data"], {})
+        self.assertIsNone(stale_get.json()["profile_comparison"])
 
         with patch("apps.resumes.tasks.analyze_resume_task.delay") as stale_delay, self.captureOnCommitCallbacks(execute=True):
             retrigger = self.client.post(analysis_url, {}, format="json")
@@ -936,4 +941,154 @@ class ResumeIntelligenceTests(APITestCase):
             refresh_res = self.client.post(analysis_url, {"refresh": True}, format="json")
         self.assertEqual(refresh_res.status_code, status.HTTP_202_ACCEPTED)
         retry_delay.assert_called_once_with(intel_id, force=True)
+
+    def test_fabricated_evidence_and_ungrounded_skills_removed_and_flagged(self):
+        resume_id = self._upload_and_parse(self.user_a)
+        analysis_url = reverse("resume-analysis", args=[resume_id])
+
+        with patch("apps.resumes.tasks.analyze_resume_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            intel_id = self.client.post(analysis_url, {}, format="json").json()["id"]
+
+        payload = _valid_resume_intelligence_payload()
+        # Python exists in text, but quote is fabricated; Rust & quote are both fabricated.
+        payload["explicit_findings"]["technical_skills"]["programming_languages"] = [
+            {"name": "Python", "evidence": "Led 200 NASA Python kernel developers"},
+            {"name": "Rust", "evidence": "Architected 10 years of Rust telemetry services"},
+        ]
+        payload["ai_observations"]["technical_strengths"] = [
+            {"strength": "Distributed queues", "basis": "explicit", "evidence": "Completely invented non-existent quote"}
+        ]
+
+        with patch(
+            "apps.ai.providers.GeminiProvider.generate",
+            return_value=AIProviderResult(
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                raw_text=json.dumps(payload),
+            ),
+        ):
+            self.assertEqual(analyze_resume_task(intel_id), "completed")
+
+        res = self.client.get(analysis_url).json()
+        langs = res["analysis_data"]["explicit_findings"]["technical_skills"]["programming_languages"]
+        self.assertEqual([item["name"] for item in langs], ["Python"])
+        self.assertEqual(langs[0]["evidence"], "")
+        self.assertEqual(res["analysis_data"]["ai_observations"]["technical_strengths"][0]["evidence"], "")
+        self.assertGreaterEqual(len(res["analysis_data"]["evidence_warnings"]), 3)
+        self.assertTrue(any(c["item"] == "Rust" for c in res["analysis_data"]["confirmation_needed"]))
+
+    def test_reprocessing_resume_invalidates_previous_analysis_and_celery_reliability(self):
+        resume_id = self._upload_and_parse(self.user_a)
+        analysis_url = reverse("resume-analysis", args=[resume_id])
+
+        with patch("apps.resumes.tasks.analyze_resume_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            intel_id = self.client.post(analysis_url, {}, format="json").json()["id"]
+
+        with patch(
+            "apps.ai.providers.GeminiProvider.generate",
+            return_value=AIProviderResult(
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                raw_text=json.dumps(_valid_resume_intelligence_payload()),
+            ),
+        ):
+            self.assertEqual(analyze_resume_task(intel_id), "completed")
+
+        # Update stored resume PDF and reprocess via process_resume_task -> previous intelligence marked stale
+        resume = Resume.objects.get(pk=resume_id)
+        updated_text = SAMPLE_RESUME_TEXT + "\nCertifications Update\nKubernetes Administrator (CKA)\n"
+        get_resume_storage(resume.storage_backend).save(resume.storage_key, _make_pdf_bytes(updated_text), "application/pdf")
+        Resume.objects.filter(pk=resume_id).update(processing_status=Resume.STATUS_FAILED)
+        with patch("apps.resumes.tasks.process_resume_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            retry_proc = self.client.post(reverse("resume-retry", args=[resume_id]))
+        self.assertEqual(retry_proc.status_code, status.HTTP_202_ACCEPTED)
+        self.assertEqual(process_resume_task(resume_id), "completed")
+
+        intel = ResumeIntelligence.objects.get(pk=intel_id)
+        self.assertEqual(intel.status, ResumeIntelligence.STATUS_STALE)
+        self.assertEqual(intel.analysis_data, {})
+        get_stale = self.client.get(analysis_url).json()
+        self.assertEqual(get_stale["status"], ResumeIntelligence.STATUS_STALE)
+        self.assertTrue(get_stale["is_stale"])
+        self.assertEqual(get_stale["analysis_data"], {})
+
+        # Celery reliability: recent active processing skips duplicate execution
+        ResumeIntelligence.objects.filter(pk=intel_id).update(status=ResumeIntelligence.STATUS_PROCESSING, updated_at=timezone.now())
+        self.assertEqual(analyze_resume_task(intel_id), "skipped")
+
+        # Transient DB error transitions back to pending before calling retry()
+        ResumeIntelligence.objects.filter(pk=intel_id).update(status=ResumeIntelligence.STATUS_PENDING, updated_at=timezone.now())
+        with (
+            patch("apps.resumes.tasks.run_resume_intelligence", side_effect=OperationalError("db blip")),
+            patch.object(analyze_resume_task, "retry", side_effect=RuntimeError("retried")) as mock_retry,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "retried"):
+                analyze_resume_task(intel_id)
+        mock_retry.assert_called_once()
+        intel.refresh_from_db()
+        self.assertEqual(intel.status, ResumeIntelligence.STATUS_PENDING)
+
+        # Stuck processing older than STALE_TASK_SECONDS is reclaimed cleanly via task or API
+        ResumeIntelligence.objects.filter(pk=intel_id).update(status=ResumeIntelligence.STATUS_PROCESSING)
+        ResumeIntelligence.objects.filter(pk=intel_id).update(updated_at=timezone.now() - timedelta(seconds=180))
+        with patch("apps.resumes.tasks.analyze_resume_task.delay") as reclaim_delay, self.captureOnCommitCallbacks(execute=True):
+            reclaim_res = self.client.post(analysis_url, {}, format="json")
+        self.assertEqual(reclaim_res.status_code, status.HTTP_202_ACCEPTED)
+        reclaim_delay.assert_called_once_with(intel_id, force=True)
+
+    def test_candidate_profile_confirmation_blocks_unintended_overwrites(self):
+        profile = CandidateProfile.objects.create(
+            user=self.user_a,
+            full_name="Verified Jane",
+            city="Mumbai",
+            summary="Verified manual summary.",
+        )
+        Skill.objects.create(profile=profile, name="Rust", category=Skill.CATEGORY_TECHNICAL)
+        resume_id = self._upload_and_parse(self.user_a)
+
+        # AI analysis + PATCH extraction must leave CandidateProfile untouched
+        with patch("apps.resumes.tasks.analyze_resume_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            intel_id = self.client.post(reverse("resume-analysis", args=[resume_id]), {}, format="json").json()["id"]
+        with patch(
+            "apps.ai.providers.GeminiProvider.generate",
+            return_value=AIProviderResult(
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                raw_text=json.dumps(_valid_resume_intelligence_payload()),
+            ),
+        ):
+            self.assertEqual(analyze_resume_task(intel_id), "completed")
+
+        patch_res = self.client.patch(
+            reverse("resume-extraction", args=[resume_id]),
+            {"reviewed_data": {"personal": {"city": "Delhi", "full_name": "Edited Jane"}, "summary": "New summary"}},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+
+        profile.refresh_from_db()
+        self.assertEqual(profile.full_name, "Verified Jane")
+        self.assertEqual(profile.city, "Mumbai")
+        self.assertEqual(profile.summary, "Verified manual summary.")
+        self.assertEqual(list(Skill.objects.filter(profile=profile).values_list("name", flat=True)), ["Rust"])
+
+        # Attempting to confirm non-existent/invalid fields fails 400
+        bad_confirm = self.client.post(
+            reverse("resume-confirm-profile", args=[resume_id]),
+            {"personal_fields": ["source"], "sections": [], "overwrite_existing": True},
+            format="json",
+        )
+        self.assertEqual(bad_confirm.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Confirming city WITHOUT overwrite_existing leaves verified "Mumbai" intact
+        no_overwrite = self.client.post(
+            reverse("resume-confirm-profile", args=[resume_id]),
+            {"personal_fields": ["city"], "sections": [], "overwrite_existing": False},
+            format="json",
+        )
+        self.assertEqual(no_overwrite.status_code, status.HTTP_200_OK)
+        self.assertEqual(no_overwrite.json()["skipped_existing"], ["city"])
+        profile.refresh_from_db()
+        self.assertEqual(profile.city, "Mumbai")
+
 

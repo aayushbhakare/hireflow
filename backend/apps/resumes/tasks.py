@@ -1,18 +1,20 @@
+from datetime import timedelta
 import logging
 
 from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.utils import timezone
 
 from apps.ai.types import AIServiceError, safe_ai_error_message
 
 from .intelligence import ResumeIntelligenceError, run_resume_intelligence
-from .models import Resume, ResumeExtraction, ResumeIntelligence
+from .models import Resume, ResumeExtraction, ResumeIntelligence, sha256_text
 from .parser import PARSER_VERSION, ResumeExtractionError, extract_text, parse_resume_text
 from .storage import ResumeStorageError, get_resume_storage
 
 logger = logging.getLogger(__name__)
+STALE_TASK_SECONDS = 120
 
 
 @shared_task(
@@ -24,11 +26,14 @@ logger = logging.getLogger(__name__)
     time_limit=45,
 )
 def process_resume_task(self, resume_id: str) -> str:
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_TASK_SECONDS)
     with transaction.atomic():
         resume = Resume.objects.select_for_update().filter(pk=resume_id).first()
         if resume is None:
             return "missing"
-        if resume.processing_status in {Resume.STATUS_PROCESSING, Resume.STATUS_COMPLETED}:
+        if resume.processing_status == Resume.STATUS_COMPLETED:
+            return "skipped"
+        if resume.processing_status == Resume.STATUS_PROCESSING and resume.updated_at >= stale_cutoff:
             return "skipped"
         resume.processing_status = Resume.STATUS_PROCESSING
         resume.processing_error = ""
@@ -63,36 +68,55 @@ def process_resume_task(self, resume_id: str) -> str:
         _mark_failed(resume_id, "Unexpected error while processing resume.")
         return "failed"
 
-    with transaction.atomic():
-        ResumeExtraction.objects.update_or_create(
-            resume=resume,
-            defaults={
-                "raw_text": raw_text,
-                "extracted_data": parsed["data"],
-                "reviewed_data": parsed["data"],
-                "missing_sections": parsed["missing_sections"],
-                "uncertain_fields": parsed["uncertain_fields"],
-                "parser_version": PARSER_VERSION,
-                "is_user_reviewed": False,
-                "confirmed_at": None,
-                "confirmed_sections": [],
-            },
-        )
-        Resume.objects.filter(pk=resume_id).update(
-            processing_status=Resume.STATUS_COMPLETED,
-            processing_error="",
-            parsed_at=timezone.now(),
-            updated_at=timezone.now(),
-        )
+    new_hash = sha256_text(raw_text)
+    try:
+        with transaction.atomic():
+            ResumeExtraction.objects.update_or_create(
+                resume=resume,
+                defaults={
+                    "raw_text": raw_text,
+                    "extracted_data": parsed["data"],
+                    "reviewed_data": parsed["data"],
+                    "missing_sections": parsed["missing_sections"],
+                    "uncertain_fields": parsed["uncertain_fields"],
+                    "parser_version": PARSER_VERSION,
+                    "is_user_reviewed": False,
+                    "confirmed_at": None,
+                    "confirmed_sections": [],
+                },
+            )
+            Resume.objects.filter(pk=resume_id).update(
+                processing_status=Resume.STATUS_COMPLETED,
+                processing_error="",
+                parsed_at=timezone.now(),
+                updated_at=timezone.now(),
+            )
+            ResumeIntelligence.objects.filter(resume_id=resume_id).exclude(content_hash=new_hash).update(
+                status=ResumeIntelligence.STATUS_STALE,
+                analysis_data={},
+                error_message="Resume content changed after analysis. Refresh analysis for current results.",
+                updated_at=timezone.now(),
+            )
+    except Exception:
+        logger.exception("Failed persisting resume extraction for resume_id=%s", resume_id)
+        _mark_failed(resume_id, "Failed to save extracted resume data.")
+        return "failed"
 
     return "completed"
 
 
 def _mark_failed(resume_id: str, reason: str) -> None:
+    now = timezone.now()
     Resume.objects.filter(pk=resume_id).update(
         processing_status=Resume.STATUS_FAILED,
         processing_error=reason[:255],
-        updated_at=timezone.now(),
+        updated_at=now,
+    )
+    ResumeIntelligence.objects.filter(resume_id=resume_id, status=ResumeIntelligence.STATUS_COMPLETED).update(
+        status=ResumeIntelligence.STATUS_STALE,
+        analysis_data={},
+        error_message="Resume reprocessing failed; previous analysis was invalidated.",
+        updated_at=now,
     )
 
 
@@ -113,6 +137,7 @@ def _mark_analysis_failed(intelligence_id: str, reason: str) -> None:
     time_limit=60,
 )
 def analyze_resume_task(self, intelligence_id: str, force: bool = False) -> str:
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_TASK_SECONDS)
     with transaction.atomic():
         intelligence = (
             ResumeIntelligence.objects.select_for_update(of=("self",))
@@ -122,7 +147,7 @@ def analyze_resume_task(self, intelligence_id: str, force: bool = False) -> str:
         )
         if intelligence is None:
             return "missing"
-        if intelligence.status == ResumeIntelligence.STATUS_PROCESSING:
+        if intelligence.status == ResumeIntelligence.STATUS_PROCESSING and intelligence.updated_at >= stale_cutoff:
             return "skipped"
         if intelligence.status == ResumeIntelligence.STATUS_COMPLETED and not force and not intelligence.is_stale:
             return "skipped"
@@ -144,24 +169,39 @@ def analyze_resume_task(self, intelligence_id: str, force: bool = False) -> str:
         logger.warning("Resume intelligence AI failure for intelligence_id=%s category=%s", intelligence_id, exc.category)
         _mark_analysis_failed(intelligence_id, safe_ai_error_message(exc))
         return "failed"
+    except OperationalError as exc:
+        logger.warning("Transient database error during resume analysis intelligence_id=%s", intelligence_id)
+        if self.request.retries < self.max_retries:
+            ResumeIntelligence.objects.filter(pk=intelligence_id).update(
+                status=ResumeIntelligence.STATUS_PENDING,
+                updated_at=timezone.now(),
+            )
+            raise self.retry(exc=exc)
+        _mark_analysis_failed(intelligence_id, "Database error while analyzing resume.")
+        return "failed"
     except Exception:
         logger.exception("Unexpected error during resume analysis intelligence_id=%s", intelligence_id)
         _mark_analysis_failed(intelligence_id, "Unexpected error while analyzing resume.")
         return "failed"
 
-    ResumeIntelligence.objects.filter(pk=intelligence_id).update(
-        status=ResumeIntelligence.STATUS_COMPLETED,
-        error_message="",
-        content_hash=content_hash,
-        prompt_version=response.prompt_version,
-        ai_provider=response.provider,
-        ai_model=response.model_id,
-        cache_hit=response.cache_hit,
-        fallback_used=response.fallback_used,
-        analysis_data=response.data,
-        analyzed_at=timezone.now(),
-        updated_at=timezone.now(),
-    )
+    try:
+        ResumeIntelligence.objects.filter(pk=intelligence_id).update(
+            status=ResumeIntelligence.STATUS_COMPLETED,
+            error_message="",
+            content_hash=content_hash,
+            prompt_version=response.prompt_version,
+            ai_provider=response.provider,
+            ai_model=response.model_id,
+            cache_hit=response.cache_hit,
+            fallback_used=response.fallback_used,
+            analysis_data=response.data,
+            analyzed_at=timezone.now(),
+            updated_at=timezone.now(),
+        )
+    except Exception:
+        logger.exception("Failed saving resume intelligence result intelligence_id=%s", intelligence_id)
+        _mark_analysis_failed(intelligence_id, "Failed to save resume analysis result.")
+        return "failed"
     return "completed"
 
 

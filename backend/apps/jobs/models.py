@@ -44,8 +44,11 @@ class JobDescriptionAnalysis(models.Model):
 
     class Meta:
         ordering = ["-created_at", "-id"]
-        indexes = [
-            models.Index(fields=["user", "description_hash"], name="job_user_desc_hash_idx"),
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "description_hash"],
+                name="uniq_job_analysis_user_hash",
+            ),
         ]
 
     def __str__(self) -> str:

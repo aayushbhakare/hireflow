@@ -1,11 +1,14 @@
+from datetime import timedelta
+
 from django.db import transaction
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .analyzer import request_job_analysis
+from .analyzer import STALE_JOB_TASK_SECONDS, request_job_analysis
 from .models import JobDescriptionAnalysis
 from .serializers import (
     JobDescriptionDetailSerializer,
@@ -64,13 +67,18 @@ class JobDescriptionAnalysisRetryView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, analysis_id):
+        stale_cutoff = timezone.now() - timedelta(seconds=STALE_JOB_TASK_SECONDS)
         with transaction.atomic():
             analysis = get_object_or_404(
                 JobDescriptionAnalysis.objects.select_for_update(),
                 pk=analysis_id,
                 user=request.user,
             )
-            if analysis.status in {JobDescriptionAnalysis.STATUS_PENDING, JobDescriptionAnalysis.STATUS_PROCESSING}:
+            is_active = (
+                analysis.status in {JobDescriptionAnalysis.STATUS_PENDING, JobDescriptionAnalysis.STATUS_PROCESSING}
+                and analysis.updated_at >= stale_cutoff
+            )
+            if is_active:
                 return Response(JobDescriptionDetailSerializer(analysis).data, status=status.HTTP_202_ACCEPTED)
             analysis.status = JobDescriptionAnalysis.STATUS_PENDING
             analysis.error_message = ""

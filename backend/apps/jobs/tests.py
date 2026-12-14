@@ -1,17 +1,22 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 import json
 from unittest.mock import patch
 
 from celery.exceptions import SoftTimeLimitExceeded
 from django.contrib.auth import get_user_model
-from django.test import override_settings
+from django.db import IntegrityError, OperationalError, close_old_connections
+from django.db.models.query import QuerySet
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from apps.ai.types import AIProviderResult
 from apps.preferences.models import JobPreference
 
-from .analyzer import MAX_JD_CHARS, request_job_analysis
+from .analyzer import MAX_JD_CHARS, hash_job_description, request_job_analysis
 from .models import JobDescriptionAnalysis
 from .tasks import analyze_job_description_task
 
@@ -307,3 +312,124 @@ class JobDescriptionAnalysisTests(APITestCase):
         self.assertTrue(should_enqueue)
         self.assertEqual(analysis.source_type, JobDescriptionAnalysis.SOURCE_CONNECTOR)
         self.assertLessEqual(len(analysis.raw_description), MAX_JD_CHARS)
+
+    def test_fabricated_jd_evidence_removed_and_flagged(self):
+        self.client.force_authenticate(user=self.user_a)
+        with patch("apps.jobs.tasks.analyze_job_description_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            analysis_id = self.client.post(self.list_url, {"raw_description": SAMPLE_JD_TEXT}, format="json").json()["id"]
+
+        payload = _valid_jd_payload()
+        # Python exists in text, quote is fabricated; Haskell + quote are both fabricated.
+        payload["technical_requirements"]["programming_languages"] = [
+            {"name": "Python", "classification": "mandatory", "evidence": "Fabricated quote not present in JD"},
+            {"name": "Haskell", "classification": "mandatory", "evidence": "10+ years of Haskell runtime design"},
+        ]
+
+        with patch(
+            "apps.ai.providers.GeminiProvider.generate",
+            return_value=AIProviderResult(
+                provider="gemini",
+                model_id="gemini-3.5-flash-lite",
+                raw_text=json.dumps(payload),
+            ),
+        ):
+            self.assertEqual(analyze_job_description_task(analysis_id), "completed")
+
+        saved = self.client.get(reverse("job-analysis-detail", args=[analysis_id])).json()["structured_data"]
+        langs = saved["technical_requirements"]["programming_languages"]
+        self.assertEqual([item["name"] for item in langs], ["Python"])
+        self.assertEqual(langs[0]["evidence"], "")
+        self.assertGreaterEqual(len(saved["evidence_warnings"]), 2)
+
+    def test_celery_reliability_duplicate_skip_stale_recovery_and_retry(self):
+        self.client.force_authenticate(user=self.user_a)
+        with patch("apps.jobs.tasks.analyze_job_description_task.delay"), self.captureOnCommitCallbacks(execute=True):
+            analysis_id = self.client.post(self.list_url, {"raw_description": SAMPLE_JD_TEXT}, format="json").json()["id"]
+
+        # Recent active processing skips duplicate execution
+        JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(status=JobDescriptionAnalysis.STATUS_PROCESSING, updated_at=timezone.now())
+        self.assertEqual(analyze_job_description_task(analysis_id), "skipped")
+
+        # Stuck processing older than 120s is recovered cleanly via retry endpoint & task execution
+        JobDescriptionAnalysis.objects.filter(pk=analysis_id).update(updated_at=timezone.now() - timedelta(seconds=180))
+        with patch("apps.jobs.tasks.analyze_job_description_task.delay") as mock_retry, self.captureOnCommitCallbacks(execute=True):
+            retry_res = self.client.post(reverse("job-analysis-retry", args=[analysis_id]))
+        self.assertEqual(retry_res.status_code, status.HTTP_202_ACCEPTED)
+        mock_retry.assert_called_once_with(analysis_id, force=True)
+
+        # Transient OperationalError resets status to pending before calling retry()
+        with (
+            patch("apps.jobs.tasks.run_job_description_analysis", side_effect=OperationalError("db blip")),
+            patch.object(analyze_job_description_task, "retry", side_effect=RuntimeError("retried")) as task_retry,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "retried"):
+                analyze_job_description_task(analysis_id)
+        task_retry.assert_called_once()
+        self.assertEqual(JobDescriptionAnalysis.objects.get(pk=analysis_id).status, JobDescriptionAnalysis.STATUS_PENDING)
+
+        # Persistence failure when saving completed result marks record FAILED cleanly
+        real_update = QuerySet.update
+
+        def fail_result_save(qs, **kwargs):
+            if "structured_data" in kwargs:
+                raise OperationalError("write failed")
+            return real_update(qs, **kwargs)
+
+        with (
+            patch(
+                "apps.ai.providers.GeminiProvider.generate",
+                return_value=AIProviderResult(
+                    provider="gemini",
+                    model_id="gemini-3.5-flash-lite",
+                    raw_text=json.dumps(_valid_jd_payload()),
+                ),
+            ),
+            patch.object(QuerySet, "update", fail_result_save),
+        ):
+            self.assertEqual(analyze_job_description_task(analysis_id), "failed")
+        self.assertEqual(JobDescriptionAnalysis.objects.get(pk=analysis_id).status, JobDescriptionAnalysis.STATUS_FAILED)
+
+        # Unexpected exception marks record FAILED without staying in processing
+        with patch("apps.jobs.tasks.run_job_description_analysis", side_effect=RuntimeError("unexpected boom")):
+            self.assertEqual(analyze_job_description_task(analysis_id), "failed")
+        self.assertEqual(JobDescriptionAnalysis.objects.get(pk=analysis_id).status, JobDescriptionAnalysis.STATUS_FAILED)
+
+
+@override_settings(GEMINI_API_KEY="AIzaTestKeyForConcurrency1234567890", GROQ_API_KEY="")
+class ConcurrentJobAnalysisTests(TransactionTestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="concurrent.jd@example.com", password="StrongPassword!1", is_email_verified=True)
+        self.list_url = reverse("job-analysis-list-create")
+
+    def test_simultaneous_identical_requests_create_single_record_and_single_task(self):
+        with patch("apps.jobs.tasks.analyze_job_description_task.delay") as mock_delay:
+            def _submit(_idx: int) -> int:
+                close_old_connections()
+                try:
+                    client = APIClient()
+                    client.force_authenticate(user=self.user)
+                    res = client.post(self.list_url, {"raw_description": SAMPLE_JD_TEXT}, format="json")
+                    return res.status_code
+                finally:
+                    close_old_connections()
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                statuses = list(pool.map(_submit, range(5)))
+
+        self.assertTrue(all(code == status.HTTP_202_ACCEPTED for code in statuses))
+        self.assertEqual(JobDescriptionAnalysis.objects.filter(user=self.user).count(), 1)
+        self.assertEqual(mock_delay.call_count, 1)
+
+    def test_database_unique_constraint_prevents_duplicate_user_hash_row(self):
+        desc_hash = hash_job_description(SAMPLE_JD_TEXT.strip())
+        JobDescriptionAnalysis.objects.create(
+            user=self.user,
+            raw_description=SAMPLE_JD_TEXT,
+            description_hash=desc_hash,
+        )
+        with self.assertRaises(IntegrityError):
+            JobDescriptionAnalysis.objects.create(
+                user=self.user,
+                raw_description=SAMPLE_JD_TEXT,
+                description_hash=desc_hash,
+            )

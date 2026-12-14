@@ -89,11 +89,13 @@ class ResumeIntelligence(models.Model):
     STATUS_PROCESSING = "processing"
     STATUS_COMPLETED = "completed"
     STATUS_FAILED = "failed"
+    STATUS_STALE = "stale"
     STATUS_CHOICES = [
         (STATUS_PENDING, "Pending"),
         (STATUS_PROCESSING, "Processing"),
         (STATUS_COMPLETED, "Completed"),
         (STATUS_FAILED, "Failed"),
+        (STATUS_STALE, "Stale"),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -113,11 +115,15 @@ class ResumeIntelligence(models.Model):
 
     @property
     def is_stale(self) -> bool:
+        if self.status == self.STATUS_STALE:
+            return True
         if self.status != self.STATUS_COMPLETED or not self.content_hash:
             return False
+        if self.resume.processing_status != Resume.STATUS_COMPLETED:
+            return True
         extraction = getattr(self.resume, "extraction", None)
         if extraction is None or not (extraction.raw_text or "").strip():
-            return False
+            return True
         return sha256_text(extraction.raw_text) != self.content_hash
 
     def __str__(self) -> str:

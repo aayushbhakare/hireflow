@@ -83,7 +83,9 @@ class ResumeListSerializer(serializers.ModelSerializer):
 
     def get_intelligence_status(self, obj: Resume) -> str | None:
         intelligence = getattr(obj, "intelligence", None)
-        return intelligence.status if intelligence is not None else None
+        if intelligence is None:
+            return None
+        return ResumeIntelligence.STATUS_STALE if intelligence.is_stale else intelligence.status
 
     def get_intelligence_stale(self, obj: Resume) -> bool:
         intelligence = getattr(obj, "intelligence", None)
@@ -170,7 +172,10 @@ class ResumeConfirmProfileSerializer(serializers.Serializer):
 
 class ResumeIntelligenceSerializer(serializers.ModelSerializer):
     resume_id = serializers.UUIDField(read_only=True)
+    status = serializers.SerializerMethodField()
+    error_message = serializers.SerializerMethodField()
     is_stale = serializers.BooleanField(read_only=True)
+    analysis_data = serializers.SerializerMethodField()
     profile_comparison = serializers.SerializerMethodField()
 
     class Meta:
@@ -195,8 +200,22 @@ class ResumeIntelligenceSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
+    def get_status(self, obj: ResumeIntelligence) -> str:
+        return ResumeIntelligence.STATUS_STALE if obj.is_stale else obj.status
+
+    def get_error_message(self, obj: ResumeIntelligence) -> str:
+        if obj.is_stale and not obj.error_message:
+            return "Resume content changed after this analysis was generated. Refresh to update."
+        return obj.error_message
+
+    def get_analysis_data(self, obj: ResumeIntelligence) -> dict:
+        # Never present invalidated/stale AI results as current output.
+        if obj.is_stale or obj.status != ResumeIntelligence.STATUS_COMPLETED:
+            return {}
+        return obj.analysis_data
+
     def get_profile_comparison(self, obj: ResumeIntelligence) -> dict | None:
-        if obj.status != ResumeIntelligence.STATUS_COMPLETED:
+        if obj.is_stale or obj.status != ResumeIntelligence.STATUS_COMPLETED:
             return None
         return compare_analysis_with_profile(
             obj.analysis_data,

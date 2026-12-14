@@ -135,3 +135,107 @@ def validate_structured_output(raw_or_dict: str | dict[str, Any], schema: dict[s
         else:
             validated[key] = value
     return validated
+
+
+_QUOTE_TRANSLATION = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2022": " ",
+        "\u25aa": " ",
+        "\u25e6": " ",
+        "\u2023": " ",
+    }
+)
+
+
+def _normalize_match_text(text: str) -> str:
+    cleaned = str(text or "").translate(_QUOTE_TRANSLATION).lower()
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _evidence_exists(norm_source: str, quote: str) -> bool:
+    norm_quote = _normalize_match_text(quote).strip(' "\'.,:;-*')
+    if not norm_quote or not any(ch.isalnum() for ch in norm_quote):
+        return False
+    segments = [seg.strip(' "\'.,:;-*') for seg in re.split(r"\.{3,}|\u2026", norm_quote)]
+    meaningful = [seg for seg in segments if len(seg) >= 3]
+    if not meaningful:
+        meaningful = [norm_quote]
+    return all(seg in norm_source for seg in meaningful)
+
+
+def _token_exists(norm_source: str, token: str) -> bool:
+    norm_token = _normalize_match_text(token).strip(' "\'.,:;')
+    if not norm_token:
+        return False
+    if len(norm_token) <= 3:
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(norm_token)}(?![a-z0-9])", norm_source))
+    return norm_token in norm_source
+
+
+def _label_for_item(node: dict[str, Any], fallback: str) -> str:
+    for key in ("name", "title", "role", "company", "requirement", "strength", "text"):
+        val = str(node.get(key) or "").strip()
+        if val:
+            return val[:120]
+    return fallback
+
+
+def verify_and_scrub_evidence(
+    payload: dict[str, Any],
+    source_text: str,
+    *,
+    prunable_list_keys: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Verify AI evidence quotes against source_text; strip fabricated quotes and flag ungrounded items."""
+    norm_source = _normalize_match_text(source_text)
+    prunable = prunable_list_keys or set()
+    warnings: list[dict[str, str]] = []
+
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            if "evidence" in node:
+                quote = str(node.get("evidence") or "").strip()
+                if quote and not _evidence_exists(norm_source, quote):
+                    label = _label_for_item(node, path)
+                    node["evidence"] = ""
+                    warnings.append(
+                        {
+                            "path": path,
+                            "item": label,
+                            "reason": "Removed unsupported evidence quotation not found in source text.",
+                        }
+                    )
+            for k, v in list(node.items()):
+                sub_path = f"{path}.{k}" if path else str(k)
+                if isinstance(v, list) and k in prunable:
+                    kept = []
+                    for idx, item in enumerate(v):
+                        if isinstance(item, dict):
+                            quote = str(item.get("evidence") or "").strip()
+                            item_name = str(item.get("name") or "").strip()
+                            if quote and not _evidence_exists(norm_source, quote) and not _token_exists(norm_source, item_name):
+                                warnings.append(
+                                    {
+                                        "path": sub_path,
+                                        "item": item_name or f"{k}[{idx}]",
+                                        "reason": "Removed ungrounded item whose name and quotation were not found in source text.",
+                                    }
+                                )
+                                continue
+                        _walk(item, f"{sub_path}[{idx}]")
+                        kept.append(item)
+                    node[k] = kept
+                else:
+                    _walk(v, sub_path)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(payload, "")
+    return warnings
