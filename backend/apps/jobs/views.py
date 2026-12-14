@@ -296,7 +296,12 @@ class CanonicalJobListView(APIView):
         qs = (
             CanonicalJob.objects.filter(user=request.user)
             .select_related("analysis")
-            .prefetch_related("source_listings", "evaluations")
+            .prefetch_related(
+                "source_listings",
+                "evaluations",
+                "application_preparations",
+                "application_preparations__selected_resume",
+            )
         )
         params = request.query_params
 
@@ -366,7 +371,12 @@ class CanonicalJobDetailView(APIView):
 
     def get(self, request, job_id):
         job = get_object_or_404(
-            CanonicalJob.objects.select_related("analysis").prefetch_related("source_listings", "evaluations"),
+            CanonicalJob.objects.select_related("analysis").prefetch_related(
+                "source_listings",
+                "evaluations",
+                "application_preparations",
+                "application_preparations__selected_resume",
+            ),
             pk=job_id,
             user=request.user,
         )
@@ -420,7 +430,16 @@ class CanonicalJobRefreshView(APIView):
             code_status = status.HTTP_503_SERVICE_UNAVAILABLE if exc.retryable else status.HTTP_400_BAD_REQUEST
             return Response({"detail": str(exc), "code": exc.code}, status=code_status)
 
-        refreshed = CanonicalJob.objects.select_related("analysis").prefetch_related("source_listings", "evaluations").get(pk=updated.pk)
+        refreshed = (
+            CanonicalJob.objects.select_related("analysis")
+            .prefetch_related(
+                "source_listings",
+                "evaluations",
+                "application_preparations",
+                "application_preparations__selected_resume",
+            )
+            .get(pk=updated.pk)
+        )
         base_state = compute_user_evaluation_base_state(request.user)
         return Response({"refresh_action": action, "job": CanonicalJobDetailSerializer(refreshed, context={"eval_base_state": base_state}).data})
 

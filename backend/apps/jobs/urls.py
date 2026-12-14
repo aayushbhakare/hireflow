@@ -19,6 +19,12 @@ from .views import (
     JobEvaluationListView,
     JobEvaluationRetryView,
 )
+from .preparation_views import (
+    JobApplicationPreparationDetailView,
+    JobPrepareApplicationView,
+    JobResumeRecommendationView,
+    JobTailoredResumeListCreateView,
+)
 
 urlpatterns = [
     path("analyses/", JobDescriptionAnalysisListCreateView.as_view(), name="job-analysis-list-create"),
@@ -28,6 +34,10 @@ urlpatterns = [
     path("<uuid:job_id>/evaluate/", JobEvaluateView.as_view(), name="job-evaluate"),
     path("<uuid:job_id>/evaluation/", JobEvaluationDetailView.as_view(), name="job-evaluation-detail"),
     path("<uuid:job_id>/evaluation/retry/", JobEvaluationRetryView.as_view(), name="job-evaluation-retry"),
+    path("<uuid:job_id>/resume-recommendation/", JobResumeRecommendationView.as_view(), name="job-resume-recommendation"),
+    path("<uuid:job_id>/tailored-resume/", JobTailoredResumeListCreateView.as_view(), name="job-tailored-resume"),
+    path("<uuid:job_id>/prepare-application/", JobPrepareApplicationView.as_view(), name="job-prepare-application"),
+    path("<uuid:job_id>/application-preparation/", JobApplicationPreparationDetailView.as_view(), name="job-application-preparation"),
     path("discovery/connectors/", DiscoveryConnectorCatalogView.as_view(), name="discovery-connectors"),
     path("discovery/schedule/", DiscoveryScheduleView.as_view(), name="discovery-schedule"),
     path("discovery/schedule/pause/", DiscoverySchedulePauseView.as_view(), name="discovery-schedule-pause"),

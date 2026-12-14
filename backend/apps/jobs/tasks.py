@@ -18,7 +18,26 @@ from .discovery import (
     sync_canonical_job_from_analysis,
 )
 from .evaluation import STALE_EVAL_TASK_SECONDS, run_job_evaluation
-from .models import DiscoveryRun, DiscoverySchedule, DiscoverySourceResult, JobDescriptionAnalysis, JobEvaluation
+from .evaluation_evidence import build_candidate_evidence_snapshot, build_job_evidence_snapshot
+from .models import (
+    ApplicationAnswer,
+    ApplicationPreparation,
+    DiscoveryRun,
+    DiscoverySchedule,
+    DiscoverySourceResult,
+    JobDescriptionAnalysis,
+    JobEvaluation,
+    ResumeRecommendation,
+    TailoredResume,
+)
+from .preparation import (
+    STALE_PREP_TASK_SECONDS,
+    compute_preparation_readiness,
+    run_application_preparation,
+)
+from .resume_recommendation import STALE_REC_TASK_SECONDS, run_resume_recommendation
+from .resume_tailoring import STALE_TAILOR_TASK_SECONDS, run_resume_tailoring
+from .application_answers import regenerate_single_answer
 
 logger = logging.getLogger(__name__)
 
@@ -292,5 +311,290 @@ def enqueue_job_evaluation(evaluation_id: str, *, force: bool = False) -> None:
                 evaluation_id,
                 "Background processing queue is unavailable. Retry when worker/broker is ready.",
             )
+
+    transaction.on_commit(_dispatch)
+
+
+def _mark_recommendation_failed(rec_id: str, reason: str) -> None:
+    ResumeRecommendation.objects.filter(pk=rec_id).update(
+        status=ResumeRecommendation.STATUS_FAILED,
+        error_message=reason[:255],
+        updated_at=timezone.now(),
+    )
+
+
+@shared_task(
+    bind=True,
+    max_retries=1,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=45,
+    time_limit=60,
+)
+def recommend_resume_task(self, rec_id: str, force: bool = False) -> str:
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_REC_TASK_SECONDS)
+    with transaction.atomic():
+        rec = (
+            ResumeRecommendation.objects.select_for_update(of=("self",))
+            .select_related("user", "canonical_job")
+            .filter(pk=rec_id)
+            .first()
+        )
+        if rec is None:
+            return "missing"
+        if rec.status == ResumeRecommendation.STATUS_PROCESSING and rec.updated_at >= stale_cutoff:
+            return "skipped"
+        if rec.status == ResumeRecommendation.STATUS_COMPLETED and not force:
+            return "skipped"
+        rec.status = ResumeRecommendation.STATUS_PROCESSING
+        rec.error_message = ""
+        rec.save(update_fields=["status", "error_message", "updated_at"])
+
+    try:
+        run_resume_recommendation(rec)
+    except SoftTimeLimitExceeded:
+        _mark_recommendation_failed(rec_id, "Resume recommendation timed out.")
+        return "failed"
+    except OperationalError as exc:
+        if self.request.retries < self.max_retries:
+            ResumeRecommendation.objects.filter(pk=rec_id).update(
+                status=ResumeRecommendation.STATUS_PENDING,
+                updated_at=timezone.now(),
+            )
+            raise self.retry(exc=exc)
+        _mark_recommendation_failed(rec_id, "Database error while recommending resume.")
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error during resume recommendation rec_id=%s", rec_id)
+        _mark_recommendation_failed(rec_id, "Unexpected error while evaluating resumes.")
+        return "failed"
+
+    return "completed"
+
+
+def enqueue_resume_recommendation(rec_id: str, *, force: bool = False) -> None:
+    def _dispatch():
+        try:
+            recommend_resume_task.delay(rec_id, force=force)
+        except Exception:
+            logger.exception("Failed to enqueue resume recommendation rec_id=%s", rec_id)
+            _mark_recommendation_failed(
+                rec_id,
+                "Background processing queue is unavailable. Retry when worker/broker is ready.",
+            )
+
+    transaction.on_commit(_dispatch)
+
+
+def _mark_tailored_failed(tailored_id: str, reason: str) -> None:
+    TailoredResume.objects.filter(pk=tailored_id).update(
+        status=TailoredResume.STATUS_FAILED,
+        error_message=reason[:255],
+        updated_at=timezone.now(),
+    )
+
+
+@shared_task(
+    bind=True,
+    max_retries=1,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=45,
+    time_limit=60,
+)
+def tailor_resume_task(self, tailored_id: str, use_ai: bool = True) -> str:
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_TAILOR_TASK_SECONDS)
+    with transaction.atomic():
+        tailored = (
+            TailoredResume.objects.select_for_update(of=("self",))
+            .select_related("user", "canonical_job", "source_resume")
+            .filter(pk=tailored_id)
+            .first()
+        )
+        if tailored is None:
+            return "missing"
+        if tailored.status == TailoredResume.STATUS_PROCESSING and tailored.updated_at >= stale_cutoff:
+            return "skipped"
+        if tailored.status in {TailoredResume.STATUS_PROPOSED, TailoredResume.STATUS_APPROVED}:
+            return "skipped"
+        tailored.status = TailoredResume.STATUS_PROCESSING
+        tailored.error_message = ""
+        tailored.save(update_fields=["status", "error_message", "updated_at"])
+
+    try:
+        run_resume_tailoring(tailored, use_ai=use_ai)
+    except SoftTimeLimitExceeded:
+        _mark_tailored_failed(tailored_id, "Resume tailoring timed out.")
+        return "failed"
+    except AIServiceError as exc:
+        _mark_tailored_failed(tailored_id, safe_ai_error_message(exc))
+        return "failed"
+    except OperationalError as exc:
+        if self.request.retries < self.max_retries:
+            TailoredResume.objects.filter(pk=tailored_id).update(
+                status=TailoredResume.STATUS_PENDING,
+                updated_at=timezone.now(),
+            )
+            raise self.retry(exc=exc)
+        _mark_tailored_failed(tailored_id, "Database error while tailoring resume.")
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error during resume tailoring tailored_id=%s", tailored_id)
+        _mark_tailored_failed(tailored_id, "Unexpected error while tailoring resume.")
+        return "failed"
+
+    return "completed"
+
+
+def enqueue_tailor_resume(tailored_id: str, *, use_ai: bool = True) -> None:
+    def _dispatch():
+        try:
+            tailor_resume_task.delay(tailored_id, use_ai=use_ai)
+        except Exception:
+            logger.exception("Failed to enqueue resume tailoring tailored_id=%s", tailored_id)
+            _mark_tailored_failed(
+                tailored_id,
+                "Background processing queue is unavailable. Retry when worker/broker is ready.",
+            )
+
+    transaction.on_commit(_dispatch)
+
+
+def _mark_preparation_failed(prep_id: str, reason: str) -> None:
+    ApplicationPreparation.objects.filter(pk=prep_id).update(
+        status=ApplicationPreparation.STATUS_FAILED,
+        error_message=reason[:255],
+        updated_at=timezone.now(),
+    )
+
+
+@shared_task(
+    bind=True,
+    max_retries=1,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=60,
+    time_limit=75,
+)
+def prepare_application_task(self, prep_id: str, force: bool = False, use_ai_answers: bool = False) -> str:
+    stale_cutoff = timezone.now() - timedelta(seconds=STALE_PREP_TASK_SECONDS)
+    with transaction.atomic():
+        prep = (
+            ApplicationPreparation.objects.select_for_update(of=("self",))
+            .select_related("user", "canonical_job", "selected_resume", "tailored_resume", "portal_connection")
+            .filter(pk=prep_id)
+            .first()
+        )
+        if prep is None:
+            return "missing"
+        if prep.status == ApplicationPreparation.STATUS_PROCESSING and prep.updated_at >= stale_cutoff:
+            return "skipped"
+        if (
+            prep.status not in {
+                ApplicationPreparation.STATUS_NOT_STARTED,
+                ApplicationPreparation.STATUS_STALE,
+                ApplicationPreparation.STATUS_FAILED,
+                ApplicationPreparation.STATUS_PROCESSING,
+            }
+            and not force
+        ):
+            return "skipped"
+        prep.status = ApplicationPreparation.STATUS_PROCESSING
+        prep.error_message = ""
+        prep.save(update_fields=["status", "error_message", "updated_at"])
+
+    try:
+        run_application_preparation(prep, use_ai_answers=use_ai_answers)
+    except SoftTimeLimitExceeded:
+        _mark_preparation_failed(prep_id, "Application preparation timed out.")
+        return "failed"
+    except OperationalError as exc:
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc)
+        _mark_preparation_failed(prep_id, "Database error while preparing application.")
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error during application preparation prep_id=%s", prep_id)
+        _mark_preparation_failed(prep_id, "Unexpected error while preparing application.")
+        return "failed"
+
+    return "completed"
+
+
+def enqueue_application_preparation(
+    prep_id: str,
+    *,
+    force: bool = False,
+    use_ai_answers: bool = False,
+) -> None:
+    def _dispatch():
+        try:
+            prepare_application_task.delay(prep_id, force=force, use_ai_answers=use_ai_answers)
+        except Exception:
+            logger.exception("Failed to enqueue application preparation prep_id=%s", prep_id)
+            _mark_preparation_failed(
+                prep_id,
+                "Background processing queue is unavailable. Retry when worker/broker is ready.",
+            )
+
+    transaction.on_commit(_dispatch)
+
+
+@shared_task(
+    bind=True,
+    max_retries=1,
+    default_retry_delay=5,
+    acks_late=True,
+    soft_time_limit=45,
+    time_limit=60,
+)
+def regenerate_answer_task(self, answer_id: str, use_ai: bool = True) -> str:
+    ans = (
+        ApplicationAnswer.objects.select_related(
+            "user",
+            "canonical_job",
+            "preparation",
+            "preparation__evaluation",
+        )
+        .filter(pk=answer_id)
+        .first()
+    )
+    if ans is None:
+        return "missing"
+
+    try:
+        cand = build_candidate_evidence_snapshot(ans.user)
+        job_snap = build_job_evidence_snapshot(ans.canonical_job)
+        regenerate_single_answer(ans, cand=cand, job_snap=job_snap, use_ai=use_ai)
+        compute_preparation_readiness(ans.preparation)
+    except SoftTimeLimitExceeded:
+        ApplicationAnswer.objects.filter(pk=answer_id).update(status=ApplicationAnswer.STATUS_FAILED)
+        return "failed"
+    except AIServiceError as exc:
+        ApplicationAnswer.objects.filter(pk=answer_id).update(
+            status=ApplicationAnswer.STATUS_FAILED,
+            clarification_prompt=safe_ai_error_message(exc),
+        )
+        return "failed"
+    except OperationalError as exc:
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc)
+        ApplicationAnswer.objects.filter(pk=answer_id).update(status=ApplicationAnswer.STATUS_FAILED)
+        return "failed"
+    except Exception:
+        logger.exception("Unexpected error regenerating answer_id=%s", answer_id)
+        ApplicationAnswer.objects.filter(pk=answer_id).update(status=ApplicationAnswer.STATUS_FAILED)
+        return "failed"
+
+    return "completed"
+
+
+def enqueue_regenerate_answer(answer_id: str, *, use_ai: bool = True) -> None:
+    def _dispatch():
+        try:
+            regenerate_answer_task.delay(answer_id, use_ai=use_ai)
+        except Exception:
+            logger.exception("Failed to enqueue answer regeneration answer_id=%s", answer_id)
+            ApplicationAnswer.objects.filter(pk=answer_id).update(status=ApplicationAnswer.STATUS_FAILED)
 
     transaction.on_commit(_dispatch)

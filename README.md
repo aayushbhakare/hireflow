@@ -2,7 +2,7 @@
 
 Job discovery, fit evaluation, and application automation platform built as a modular Django monolith with isolated background and browser workers.
 
-Current status: **Phase 8 (Eligibility, Suitability & Application Priority Scoring)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing and Resume Intelligence, Job Preferences, encrypted Portal Connection management, a centralized Gemini/Groq AI service, structured Job Description Analysis, source-modular Job Discovery, and deterministic/AI-assisted candidate-job eligibility, suitability, and priority scoring.
+Current status: **Phase 9 (Resume Selection & Application Preparation)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing and Resume Intelligence, Job Preferences, encrypted Portal Connection and Portal Resume State management, a centralized Gemini/Groq AI service, structured Job Description Analysis, source-modular Job Discovery, candidate-job eligibility/suitability/priority scoring, and job-specific resume recommendation, optional verifiable tailoring, verified field mapping, and grounded answer preparation.
 
 ## Stack
 
@@ -27,6 +27,7 @@ HireFlow/
 │   ├── requirements.txt
 │   └── verify_setup.py
 ├── docs/
+│   ├── APPLICATION_PREPARATION.md
 │   ├── DISCOVERY_AND_CONNECTORS.md
 │   ├── EVALUATION_AND_SCORING.md
 │   └── SETUP.md
@@ -112,12 +113,13 @@ HireFlow/
    python browser_worker/verify_setup.py
    ```
 
-## Phase 6–8 Features
+## Phase 6–9 Features
 
 - **Resume Intelligence (`/resumes/`):** Runs AI analysis on extracted resume text (via Celery and the central `AIService`), separating explicit findings, AI observations, and unverified profile comparison highlights (`matching`, `missing from profile`, `absent from resume`, `conflicts`, `clarifications`).
 - **Job Description Analysis (`/jobs/analyze/`):** Extracts structured requirements from pasted or connector-supplied job descriptions (`mandatory`, `preferred`, `informational`, `unknown`) with supporting evidence quotes, deduplicates repeated descriptions per user, and preserves missing details as `unknown`.
 - **Job Discovery and Connectors (`/jobs/discover/`):** Discovers listings asynchronously from modular sources (`remotive` public API and `company_portal` Greenhouse/Lever/JSON-LD boards, plus user-assisted session status for `naukri` and honest unsupported indicators for `wellfound`, `instahyre`, `linkedin`, and `indeed`), deduplicates jobs across portals, preserves missing fields as unknown, and tracks discovery sources separately from resolved application destinations. See [docs/DISCOVERY_AND_CONNECTORS.md](docs/DISCOVERY_AND_CONNECTORS.md).
 - **Eligibility, Suitability & Application Priority Scoring (`/jobs/discover/`):** Independently evaluates mandatory eligibility (`eligible`, `ineligible`, `unknown`), 11-factor normalized suitability scores with completeness/provisional indicators, verified evidence citations, and location-free application priority (`high`, `medium`, `low`, `not_actionable`). See [docs/EVALUATION_AND_SCORING.md](docs/EVALUATION_AND_SCORING.md).
+- **Resume Selection & Application Preparation (`/jobs/<id>/prepare/`):** Recommends the strongest processed library resume for each role (excluding location), tracks portal profile resume state separately with user confirmation (`/portals/`), generates optional verifiable tailored resume proposals requiring approval before download, maps verified profile fields and sensitive declarations, and drafts grounded screening answers with strict readiness gates before submission is even considered. See [docs/APPLICATION_PREPARATION.md](docs/APPLICATION_PREPARATION.md).
 
 ## Troubleshooting
 

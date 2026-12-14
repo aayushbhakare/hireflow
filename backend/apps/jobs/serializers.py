@@ -218,6 +218,7 @@ class CanonicalJobListSerializer(serializers.ModelSerializer):
     analysis_id = serializers.UUIDField(read_only=True)
     analysis_status = serializers.SerializerMethodField()
     evaluation_summary = serializers.SerializerMethodField()
+    preparation_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = CanonicalJob
@@ -249,6 +250,7 @@ class CanonicalJobListSerializer(serializers.ModelSerializer):
             "analysis_id",
             "analysis_status",
             "evaluation_summary",
+            "preparation_summary",
         )
         read_only_fields = fields
 
@@ -257,6 +259,24 @@ class CanonicalJobListSerializer(serializers.ModelSerializer):
 
     def get_analysis_status(self, obj: CanonicalJob) -> str | None:
         return obj.analysis.status if obj.analysis else None
+
+    def get_preparation_summary(self, obj: CanonicalJob) -> dict | None:
+        preps = list(obj.application_preparations.all())
+        if not preps:
+            return None
+        prep = preps[0]
+        return {
+            "id": str(prep.id),
+            "status": prep.status,
+            "selected_resume_title": prep.selected_resume.title if prep.selected_resume else None,
+            "use_tailored_resume": prep.use_tailored_resume,
+            "portal_resume_status": prep.portal_resume_status,
+            "missing_count": len(prep.missing_items or []),
+            "conflicts_count": len(prep.conflicts or []),
+            "approvals_count": len(prep.required_approvals or []),
+            "blockers_count": len(prep.blockers or []),
+            "prepared_at": prep.prepared_at.isoformat() if prep.prepared_at else None,
+        }
 
     def get_evaluation_summary(self, obj: CanonicalJob) -> dict | None:
         evals = list(obj.evaluations.all())

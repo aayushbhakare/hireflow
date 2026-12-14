@@ -1,0 +1,158 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Application Preparation — HireFlow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-gate" class="panel hidden">
+    <h1 class="page-title">Sign in required</h1>
+    <p class="page-subtitle">Please sign in to inspect resume recommendations and prepare your application package.</p>
+    <div class="action-row" style="margin-top: 1rem;">
+      <a id="signin-next-link" href="/login/" class="btn btn-primary">Sign In</a>
+      <a href="/register/" class="btn btn-secondary">Create Account</a>
+    </div>
+  </section>
+
+  <section id="prepare-workspace" class="hidden" data-job-id="{{ job_id }}">
+    <div class="page-header">
+      <div>
+        <h1 id="prep-job-title" class="page-title">Application Preparation</h1>
+        <p id="prep-job-subtitle" class="page-subtitle">Loading job context and readiness checks...</p>
+      </div>
+      <div class="action-row">
+        <button id="run-prepare-btn" type="button" class="btn btn-primary">Prepare / Refresh Package</button>
+        <button id="run-rec-btn" type="button" class="btn btn-secondary btn-sm">Run Resume Recommendation</button>
+        <a href="/jobs/discover/" class="btn btn-secondary btn-sm">Back to Jobs</a>
+      </div>
+    </div>
+
+    <div id="prep-stale-banner" class="banner banner--warning hidden"></div>
+
+    <div class="summary-grid">
+      <div class="stat-card">
+        <span class="stat-label">Preparation Status</span>
+        <span id="stat-prep-status" class="stat-value">Not started</span>
+        <span id="stat-prep-meta" class="stat-meta">No submission actions live here</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Recommended Resume</span>
+        <span id="stat-rec-resume" class="stat-value">Pending</span>
+        <span id="stat-rec-score" class="stat-meta">Location excluded from scoring</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Portal Resume State</span>
+        <span id="stat-portal-state" class="stat-value">Unknown</span>
+        <span id="stat-portal-meta" class="stat-meta">Never overwritten automatically</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Pending Actions</span>
+        <span id="stat-pending-count" class="stat-value">0</span>
+        <span id="stat-pending-meta" class="stat-meta">Blockers, inputs, or approvals</span>
+      </div>
+    </div>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Readiness &amp; Blockers Checklist</h2>
+          <p class="muted">HireFlow marks a package ready only when eligibility is verified, an approved resume matches your plan, required fields and sensitive declarations are handled, and answers are approved.</p>
+        </div>
+        <div id="prep-status-badges" class="badge-row"></div>
+      </div>
+      <div id="readiness-alerts" class="review-alerts"></div>
+      <div id="readiness-checklist" class="card-stack"></div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Resume Recommendation &amp; Library Selection</h2>
+          <p class="muted">Evaluates every processed resume against this job's requirements without altering your verified Candidate Profile or original files.</p>
+        </div>
+        <div class="action-row">
+          <label class="inline-select-label">
+            Selected Resume
+            <select id="selected-resume-select"></select>
+          </label>
+          <button id="save-resume-choice-btn" type="button" class="btn btn-secondary btn-sm">Use Selected Resume</button>
+        </div>
+      </div>
+      <div id="recommendation-container" class="stack-form">
+        <div class="empty-state">Run Resume Recommendation or Prepare Package to compare resumes in your library.</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Portal Resume Awareness</h2>
+          <p class="muted">Separates HireFlow's Resume Library from what is currently active on external job portals.</p>
+        </div>
+        <button id="confirm-portal-resume-btn" type="button" class="btn btn-secondary btn-sm hidden">Confirm Portal Resume</button>
+      </div>
+      <div id="portal-comparison-container">
+        <div class="empty-state">Portal comparison appears once preparation runs.</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Optional Tailored Resume Proposal</h2>
+          <p class="muted">Optional reordering and phrasing from your verified facts. Original resumes remain untouched, and editing any proposed section clears approval until you re-approve.</p>
+        </div>
+        <div class="action-row">
+          <button id="generate-tailored-btn" type="button" class="btn btn-secondary btn-sm">Generate Tailored Proposal</button>
+        </div>
+      </div>
+      <div id="tailored-container">
+        <div class="empty-state">No tailored resume generated for this job yet. Tailoring is optional.</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Application Field Mappings &amp; Sensitive Declarations</h2>
+          <p class="muted">Maps verified profile fields cleanly, surfaces conflicts without overwriting your profile, and keeps sensitive declarations unapproved until you submit them explicitly.</p>
+        </div>
+        <button id="save-fields-btn" type="button" class="btn btn-primary btn-sm">Save Field Updates</button>
+      </div>
+      <div id="fields-container">
+        <div class="empty-state">Prepare the application package to inspect mapped fields.</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Application Screening Answers</h2>
+          <p class="muted">Grounded in your verified Candidate Profile and preferences. Sensitive legal/eligibility questions never receive invented responses.</p>
+        </div>
+      </div>
+      <div id="answers-container" class="card-stack">
+        <div class="empty-state">Prepare the application package to draft screening answers.</div>
+      </div>
+      <hr class="divider">
+      <form id="add-question-form" class="form-grid">
+        <label>
+          Add custom screening question
+          <input type="text" name="question_text" placeholder="e.g. Tell us about your backend API scaling work" required minlength="5" maxlength="400">
+        </label>
+        <div class="action-row" style="align-items: flex-end;">
+          <button type="submit" class="btn btn-secondary btn-sm">Add &amp; Draft Answer</button>
+        </div>
+      </form>
+    </section>
+
+    <div class="banner banner--info">
+      HireFlow stops at application preparation in this phase. External application submission is intentionally excluded until reviewed user-guided execution is enabled later.
+    </div>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/application_prepare.js' %}?v=10"></script>
+{% endblock %}

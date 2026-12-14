@@ -636,6 +636,7 @@
         const origHref = safeHttpsUrl(job.canonical_url);
         const appHref = safeHttpsUrl(job.application_url);
         const ev = job.evaluation_summary;
+        const prep = job.preparation_summary;
 
         const badges = el("div", { className: "badge-row" }, [
           el("span", { className: "badge badge--preferred", textContent: `Source: ${(job.discovered_sources || [job.primary_source]).join(", ")}` }),
@@ -675,6 +676,18 @@
           }
         }
 
+        if (prep) {
+          const prepCls =
+            prep.status === "ready"
+              ? "badge--completed"
+              : prep.status === "blocked" || prep.status === "failed"
+              ? "badge--failed"
+              : prep.status === "stale"
+              ? "badge--stale"
+              : "badge--processing";
+          badges.appendChild(el("span", { className: `badge ${prepCls}`, textContent: `Prep: ${prep.status.replace(/_/g, " ")}` }));
+        }
+
         const metaText = [
           job.company_name || "Company unknown",
           job.location || "Location unknown",
@@ -708,6 +721,11 @@
                 onClick: () => openEvaluationModal(job.id, job.title),
               })
             : null,
+          el("a", {
+            href: `/jobs/${job.id}/prepare/`,
+            className: "btn btn-secondary btn-sm",
+            textContent: prep ? "Review Preparation" : "Prepare Application",
+          }),
           origHref
             ? el("a", {
                 href: origHref,

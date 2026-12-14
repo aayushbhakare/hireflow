@@ -91,6 +91,87 @@
     await runPortalAction(item.connection.id, "disconnect", `${item.name} disconnected.`);
   }
 
+  async function openPortalResumeModal(item) {
+    clearBanner(banner);
+    try {
+      const rState = await apiFetch(`/api/portals/${item.connection.id}/resume-state/`);
+      openCustomModal({
+        title: `${item.name} — Portal Resume State`,
+        renderBody: (body, close) => {
+          const errBox = el("div", { className: "banner banner--error hidden" });
+          const info = el("div", { className: "meta-kv", style: "margin-bottom: 0.9rem;" }, [
+            el("div", { className: "meta-kv-item" }, [
+              el("span", { className: "meta-kv-label", textContent: "State" }),
+              el("span", { className: "meta-kv-value", textContent: String(rState.status || "unknown").replace(/_/g, " ") }),
+            ]),
+            el("div", { className: "meta-kv-item" }, [
+              el("span", { className: "meta-kv-label", textContent: "Detected / Confirmed Resume" }),
+              el("span", { className: "meta-kv-value", textContent: rState.matched_library_resume_title || rState.detected_resume_name || "Unknown" }),
+            ]),
+          ]);
+          body.appendChild(info);
+          body.appendChild(el("p", { className: "muted", textContent: (rState.comparison && rState.comparison.explanation) || rState.comparison_notes || "" }));
+
+          const form = el("form", { className: "stack-form", style: "margin-top: 0.9rem;" });
+          const statusSel = el("select", { name: "status" }, [
+            el("option", { value: "known", textContent: "Known — uploaded on portal profile" }),
+            el("option", { value: "not_applicable", textContent: "Not applicable — per-application upload" }),
+            el("option", { value: "unknown", textContent: "Unknown / Unverified" }),
+          ]);
+          statusSel.value = rState.status === "not_applicable" ? "not_applicable" : "known";
+          const libSel = el("select", { name: "matched_library_resume_id" }, [
+            el("option", { value: "", textContent: "Not linked to Library" }),
+            ...state.resumes.map((r) => el("option", { value: r.id, textContent: r.title })),
+          ]);
+          if (rState.matched_library_resume_id) libSel.value = rState.matched_library_resume_id;
+          const nameInput = el("input", {
+            type: "text",
+            name: "detected_resume_name",
+            maxLength: "255",
+            value: rState.detected_resume_name || "",
+            placeholder: "Resume filename/title on this portal",
+          });
+          const saveBtn = el("button", { type: "submit", className: "btn btn-primary", textContent: "Confirm State" });
+          form.appendChild(errBox);
+          form.appendChild(el("label", {}, ["Portal resume state", statusSel]));
+          form.appendChild(el("label", {}, ["Linked library resume", libSel]));
+          form.appendChild(el("label", {}, ["Portal resume title", nameInput]));
+          form.appendChild(
+            el("div", { className: "hf-modal-actions" }, [
+              el("button", { type: "button", className: "btn btn-secondary", textContent: "Close", onClick: () => close(null) }),
+              saveBtn,
+            ])
+          );
+          form.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            clearBanner(errBox);
+            saveBtn.disabled = true;
+            try {
+              await apiFetch(`/api/portals/${item.connection.id}/resume-state/confirm/`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  status: statusSel.value,
+                  matched_library_resume_id: libSel.value || null,
+                  detected_resume_name: nameInput.value.trim(),
+                }),
+              });
+              close(true);
+              showBanner(banner, `${item.name} portal resume state confirmed.`, "success");
+            } catch (err) {
+              showBanner(errBox, err.message, "error");
+            } finally {
+              saveBtn.disabled = false;
+            }
+          });
+          body.appendChild(form);
+        },
+      });
+    } catch (err) {
+      showBanner(banner, err.message, "error");
+    }
+  }
+
   function openDetailsModal(item) {
     const conn = item.connection;
     openCustomModal({
@@ -244,6 +325,14 @@
             className: "btn btn-secondary btn-sm",
             textContent: "Reconnect",
             onClick: () => runPortalAction(conn.id, "reconnect", "Reconnection initiated."),
+          })
+        );
+        actions.appendChild(
+          el("button", {
+            type: "button",
+            className: "btn btn-secondary btn-sm",
+            textContent: "Portal Resume",
+            onClick: () => openPortalResumeModal(item),
           })
         );
         if (conn.status !== "disconnected") {

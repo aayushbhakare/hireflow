@@ -38,6 +38,7 @@ urlpatterns = [
     path("portals/", TemplateView.as_view(template_name="portals.html"), name="portals-page"),
     path("ai/", TemplateView.as_view(template_name="ai.html"), name="ai-page"),
     path("jobs/discover/", TemplateView.as_view(template_name="jobs_discover.html"), name="job-discover-page"),
+    path("jobs/<uuid:job_id>/prepare/", TemplateView.as_view(template_name="application_prepare.html"), name="job-prepare-page"),
     path("jobs/analyze/", TemplateView.as_view(template_name="job_analysis.html"), name="job-analysis-page"),
     path("api/health/", health, name="health"),
     path("api/auth/", include("apps.accounts.urls")),
@@ -47,6 +48,8 @@ urlpatterns = [
     path("api/portals/", include("apps.portals.urls")),
     path("api/ai/", include("apps.ai.urls")),
     path("api/jobs/", include("apps.jobs.urls")),
+    path("api/tailored-resumes/", include("apps.jobs.tailored_urls")),
+    path("api/application-preparations/", include("apps.jobs.preparation_urls")),
 ]
 
 if settings.DEBUG:

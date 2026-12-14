@@ -7,7 +7,11 @@ class JobsConfig(AppConfig):
 
     def ready(self) -> None:
         from . import analyzer  # noqa: F401
+        from . import application_answers  # noqa: F401
         from . import evaluation_validators  # noqa: F401
+        from . import resume_tailoring  # noqa: F401
         from .evaluation import register_evaluation_signals
+        from .preparation import register_preparation_signals
 
         register_evaluation_signals()
+        register_preparation_signals()
