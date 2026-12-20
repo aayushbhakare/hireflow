@@ -135,8 +135,8 @@ class ResumeLibraryTests(APITestCase):
     def test_frontend_resumes_page_renders(self):
         res = self.client.get(reverse("resumes-page"))
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, "Resume Library")
-        self.assertContains(res, "/static/js/resumes.js")
+        self.assertContains(res, 'id="root"')
+        self.assertContains(res, "/static/assets/")
 
     def test_unauthenticated_access_rejected(self):
         self.assertEqual(self.client.get(self.list_url).status_code, status.HTTP_403_FORBIDDEN)

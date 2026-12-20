@@ -12,40 +12,40 @@ from config.logging import JsonFormatter
 
 
 class FoundationTests(TestCase):
-    def test_home_page_renders_and_links_stylesheet(self):
+    def test_home_page_renders_react_spa_shell(self):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "HireFlow")
-        self.assertContains(response, "/static/css/app.css")
+        self.assertContains(response, 'id="root"')
+        self.assertContains(response, "/static/assets/")
 
-    def test_phase4_frontend_pages_render_with_shared_navigation(self):
-        pages = [
-            ("/login/", "/static/js/auth.js"),
-            ("/register/", "/static/js/auth.js"),
-            ("/verify-email/", "/static/js/auth.js"),
-            ("/reset-password/", "/static/js/auth.js"),
-            ("/profile/", "/static/js/profile.js"),
-            ("/resumes/", "/static/js/resumes.js"),
-            ("/jobs/discover/", "/static/js/jobs_discover.js"),
-            ("/jobs/batches/", "/static/js/jobs_batches.js"),
-            ("/jobs/analyze/", "/static/js/job_analysis.js"),
-            ("/preferences/", "/static/js/preferences.js"),
-            ("/portals/", "/static/js/portals.js"),
-            ("/ai/", "/static/js/ai.js"),
+    def test_frontend_spa_routes_render_index(self):
+        routes = [
+            "/landing",
+            "/landing/",
+            "/login",
+            "/login/",
+            "/register/",
+            "/verify-email/",
+            "/forgot-password/",
+            "/reset-password/",
+            "/profile/",
+            "/resumes/",
+            "/jobs/discover/",
+            "/jobs/batches/",
+            "/jobs/analyze/",
+            "/preferences/",
+            "/portals/",
+            "/ai/",
         ]
-        for url, script in pages:
+        for url in routes:
             res = self.client.get(url)
             self.assertEqual(res.status_code, 200, msg=f"Failed rendering {url}")
-            self.assertContains(res, "/static/css/app.css")
-            self.assertContains(res, "/static/js/app.js")
-            self.assertContains(res, script)
-            self.assertContains(res, 'href="/jobs/discover/"')
-            self.assertContains(res, 'href="/jobs/analyze/"')
-            self.assertContains(res, 'href="/preferences/"')
-            self.assertContains(res, 'href="/portals/"')
+            self.assertContains(res, 'id="root"')
+            self.assertContains(res, "/static/assets/")
 
-    def test_static_css_file_exists(self):
-        self.assertIsNotNone(finders.find("css/app.css"))
+    def test_static_spa_index_exists(self):
+        self.assertIsNotNone(finders.find("index.html"))
 
     def test_health_endpoint_checks_database(self):
         response = self.client.get("/api/health/")

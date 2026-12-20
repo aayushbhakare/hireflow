@@ -140,8 +140,8 @@ class JobDescriptionAnalysisTests(APITestCase):
     def test_frontend_page_renders_and_requires_api_auth(self):
         page_res = self.client.get(reverse("job-analysis-page"))
         self.assertEqual(page_res.status_code, 200)
-        self.assertContains(page_res, "Job Description Analysis")
-        self.assertContains(page_res, "/static/js/job_analysis.js")
+        self.assertContains(page_res, 'id="root"')
+        self.assertContains(page_res, "/static/assets/")
 
         self.assertEqual(self.client.get(self.list_url).status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(self.client.post(self.list_url, {"raw_description": SAMPLE_JD_TEXT}).status_code, status.HTTP_403_FORBIDDEN)

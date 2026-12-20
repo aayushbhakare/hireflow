@@ -36,3 +36,6 @@ test-results/
 browser_worker/.auth/
 browser_worker/.sessions/
 browser_worker/profiles/
+
+# Frontend dependencies
+frontend/node_modules/

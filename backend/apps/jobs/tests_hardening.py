@@ -296,13 +296,11 @@ class Phase12HardeningRegressionTests(APITestCase):
             )
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Verify shared JS URL helpers and safe next= handling on auth page
-        js_root = Path(settings.PROJECT_ROOT) / "frontend" / "static" / "js"
-        app_js = (js_root / "app.js").read_text(encoding="utf-8")
-        auth_js = (js_root / "auth.js").read_text(encoding="utf-8")
-        self.assertIn("safeExternalUrl", app_js)
-        self.assertIn("safeNextUrl", auth_js)
-        self.assertIn('next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\\\")', auth_js)
+        # Verify shared React URL helpers and safe next= handling on auth page
+        api_js = (Path(settings.PROJECT_ROOT) / "frontend" / "src" / "lib" / "api.js").read_text(encoding="utf-8")
+        self.assertIn("export function safeExternalUrl", api_js)
+        self.assertIn("export function safeNextUrl", api_js)
+        self.assertIn("next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\\\')", api_js)
 
         login_page = self.client.get("/login/?next=//evil.example")
         self.assertEqual(login_page.status_code, status.HTTP_200_OK)

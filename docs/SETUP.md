@@ -131,3 +131,20 @@ When deploying with `DJANGO_SETTINGS_MODULE=config.settings.production`:
 - Set `DJANGO_CSRF_TRUSTED_ORIGINS` (for example `https://hireflow.example.com`) and `DJANGO_NUM_PROXIES` to the number of trusted reverse proxies in front of Django (`0` when direct so spoofed `X-Forwarded-For` headers cannot bypass rate limits).
 - Production uses `REDIS_URL` for shared DRF throttling (`django.core.cache.backends.redis.RedisCache`).
 - Configure `AI_USER_RATE_LIMIT_PER_MINUTE` and `AI_USER_DAILY_REQUEST_LIMIT` alongside the global `AI_RATE_LIMIT_PER_MINUTE` and `AI_DAILY_REQUEST_LIMIT` caps to keep per-user AI usage bounded.
+
+## 7. Frontend Build (React + Vite + Tailwind)
+
+Django serves the compiled React SPA from `frontend/dist/`.
+
+```bash
+cd frontend
+npm install
+npm run build
+```
+
+For local hot-reload development, run Django on port `8000` and Vite on port `5173` (which proxies `/api` requests to `http://127.0.0.1:8000`):
+
+```bash
+cd frontend
+npm run dev
+```

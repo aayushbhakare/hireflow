@@ -55,7 +55,7 @@ ROOT_URLCONF = "config.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [PROJECT_ROOT / "frontend" / "templates"],
+        "DIRS": [PROJECT_ROOT / "frontend" / "dist"],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [
@@ -120,7 +120,7 @@ USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = "/static/"
-STATICFILES_DIRS = [PROJECT_ROOT / "frontend" / "static"]
+STATICFILES_DIRS = [PROJECT_ROOT / "frontend" / "dist"]
 STATIC_ROOT = PROJECT_ROOT / "staticfiles"
 
 MEDIA_URL = "/media/"
