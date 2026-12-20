@@ -645,6 +645,203 @@ def enqueue_application_execution(execution_id: str) -> None:
 
 @shared_task
 def cleanup_expired_executions_task() -> int:
-    from .execution_auth import cleanup_expired_application_executions
+    from .batch import cleanup_expired_batches
 
-    return cleanup_expired_application_executions()
+    return cleanup_expired_batches()
+
+
+def _fail_safe_batch_abort(batch_id: str, reason: str) -> str:
+    from .batch import _finalize_batch_status_if_idle, recover_stale_batches
+    from .execution_auth import recover_stale_application_executions
+    from .models import ApplicationBatch, ApplicationBatchItem
+
+    recover_stale_application_executions()
+    recover_stale_batches()
+    with transaction.atomic():
+        batch = ApplicationBatch.objects.select_for_update(of=("self",)).filter(pk=batch_id).first()
+        if batch is None:
+            return "missing"
+        if batch.status in ApplicationBatch.TERMINAL_STATUSES:
+            return batch.status
+        remaining = batch.items.filter(state=ApplicationBatchItem.STATE_REMAINING).exists()
+        if remaining and not batch.cancel_requested:
+            batch.status = ApplicationBatch.STATUS_STAGE_2_READY
+            batch.error_message = reason[:255]
+            batch.expires_at = None
+            batch.save(update_fields=["status", "error_message", "expires_at", "updated_at"])
+            return batch.status
+        batch.error_message = reason[:255]
+        batch.save(update_fields=["error_message", "updated_at"])
+        finalized = _finalize_batch_status_if_idle(batch)
+        if finalized.status in ApplicationBatch.ACTIVE_STATUSES:
+            from .batch import _batch_has_protected_state
+            from .execution_auth import default_execution_expiry
+
+            finalized.status = ApplicationBatch.STATUS_FAILED
+            finalized.completed_at = timezone.now()
+            finalized.expires_at = None if _batch_has_protected_state(finalized) else default_execution_expiry()
+            finalized.save(update_fields=["status", "completed_at", "expires_at", "updated_at"])
+        return finalized.status
+
+
+@shared_task(
+    bind=True,
+    max_retries=0,
+    acks_late=False,
+    reject_on_worker_lost=False,
+    soft_time_limit=600,
+    time_limit=660,
+)
+def run_batch_pipeline_task(self, batch_id: str) -> str:
+    from .batch import run_batch_stage_1
+
+    try:
+        batch = run_batch_stage_1(batch_id, enqueue_analysis_fn=enqueue_job_analysis)
+        return batch.status if batch is not None else "missing"
+    except SoftTimeLimitExceeded:
+        return _fail_safe_batch_abort(batch_id, "Batch Stage 1 timed out before completion.")
+    except Exception:
+        logger.exception("Unexpected error during batch orchestration batch_id=%s", batch_id)
+        return _fail_safe_batch_abort(batch_id, "Batch orchestration interrupted unexpectedly.")
+
+
+def enqueue_batch_pipeline(batch_id: str) -> None:
+    def _dispatch():
+        try:
+            run_batch_pipeline_task.delay(batch_id)
+        except Exception:
+            logger.exception("Failed to enqueue batch orchestration batch_id=%s", batch_id)
+            _fail_safe_batch_abort(
+                batch_id,
+                "Background processing queue is unavailable. Start Redis/Celery and retry.",
+            )
+
+    transaction.on_commit(_dispatch)
+
+
+@shared_task(
+    bind=True,
+    max_retries=8,
+    default_retry_delay=3,
+    acks_late=False,
+    reject_on_worker_lost=False,
+    soft_time_limit=150,
+    time_limit=180,
+)
+def execute_batch_item_task(
+    self,
+    batch_id: str,
+    item_id: str,
+    allow_auto_authorize: bool = False,
+    expected_hash: str = "",
+) -> str:
+    from .batch import _finalize_batch_status_if_idle, _set_item_outcome, execute_batch_item
+    from .execution import recover_execution_abort
+    from .models import ApplicationBatch, ApplicationBatchItem
+
+    batch = ApplicationBatch.objects.filter(pk=batch_id).first()
+    item = ApplicationBatchItem.objects.filter(pk=item_id, batch_id=batch_id).first()
+    if batch is None or item is None:
+        return "missing"
+
+    if item.retry_blocked or item.state == ApplicationBatchItem.STATE_UNCERTAIN:
+        _finalize_batch_status_if_idle(batch)
+        return item.state
+
+    try:
+        updated_item, outcome = execute_batch_item(
+            batch,
+            item,
+            allow_auto_authorize=allow_auto_authorize,
+            expected_hash=expected_hash,
+            require_explicit_reauth_after_invalidation=True,
+        )
+    except SoftTimeLimitExceeded:
+        if item.execution_id:
+            recover_execution_abort(str(item.execution_id), "Batch item worker timed out.")
+        _finalize_batch_status_if_idle(batch)
+        return "aborted"
+    except Exception:
+        logger.exception("Unexpected error in execute_batch_item_task batch_id=%s item_id=%s", batch_id, item_id)
+        if item.execution_id:
+            recover_execution_abort(str(item.execution_id), "Unexpected worker crash in batch item.")
+        _finalize_batch_status_if_idle(batch)
+        return "failed"
+
+    if outcome == "concurrency_limit_reached":
+        if self.request.retries < self.max_retries:
+            raise self.retry(countdown=3)
+        _set_item_outcome(
+            updated_item,
+            state=ApplicationBatchItem.STATE_SKIPPED,
+            reason="concurrency_limit_reached",
+            detail="Skipped after concurrency wait limit elapsed.",
+        )
+
+    _finalize_batch_status_if_idle(batch)
+    return updated_item.state
+
+
+def enqueue_batch_item_execution(
+    batch_id: str,
+    item_id: str,
+    allow_auto_authorize: bool = False,
+    expected_hash: str = "",
+) -> None:
+    def _dispatch():
+        try:
+            execute_batch_item_task.delay(
+                batch_id,
+                item_id,
+                allow_auto_authorize=allow_auto_authorize,
+                expected_hash=expected_hash,
+            )
+        except Exception:
+            logger.exception("Failed to enqueue batch item execution item_id=%s", item_id)
+            from .batch import _finalize_batch_status_if_idle, _set_item_outcome
+            from .models import ApplicationBatch, ApplicationBatchItem
+
+            item = ApplicationBatchItem.objects.filter(pk=item_id, batch_id=batch_id).first()
+            batch = ApplicationBatch.objects.filter(pk=batch_id).first()
+            if item is not None:
+                _set_item_outcome(
+                    item,
+                    state=ApplicationBatchItem.STATE_FAILED,
+                    reason="queue_unavailable",
+                    detail="Background worker queue unavailable.",
+                )
+            if batch is not None:
+                _finalize_batch_status_if_idle(batch)
+
+    transaction.on_commit(_dispatch)
+
+
+@shared_task
+def dispatch_due_batch_runs_task() -> int:
+    from .batch import BatchError, create_batch
+    from .models import ApplicationBatch, BatchAutomationRule
+
+    now = timezone.now()
+    due_rules = BatchAutomationRule.objects.select_related("user").filter(
+        schedule_enabled=True,
+        next_batch_at__isnull=False,
+        next_batch_at__lte=now,
+    )
+    dispatched = 0
+    for rule in due_rules:
+        try:
+            batch = create_batch(
+                rule.user,
+                trigger_type=ApplicationBatch.TRIGGER_SCHEDULED,
+                auto_authorize_stage_1=False,
+            )
+        except BatchError:
+            # Do not fail or block peer users if one user already has unresolved items or invalid config.
+            BatchAutomationRule.objects.filter(pk=rule.pk).update(
+                next_batch_at=now + timedelta(minutes=rule.schedule_interval_minutes),
+                updated_at=now,
+            )
+            continue
+        enqueue_batch_pipeline(str(batch.id))
+        dispatched += 1
+    return dispatched

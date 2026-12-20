@@ -1,0 +1,283 @@
+{% extends "base.html" %}
+{% load static %}
+
+{% block title %}Batch Automation — HireFlow{% endblock %}
+
+{% block content %}
+  <div id="status-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <section id="auth-gate" class="panel hidden">
+    <h1 class="page-title">Sign in required</h1>
+    <p class="page-subtitle">Please sign in to configure batch rules, run two-stage discovery &amp; application automation, and inspect temporary reports.</p>
+    <div class="action-row" style="margin-top: 1rem;">
+      <a href="/login/?next=/jobs/batches/" class="btn btn-primary">Sign In</a>
+      <a href="/register/" class="btn btn-secondary">Create Account</a>
+    </div>
+  </section>
+
+  <section id="batches-workspace" class="hidden">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Two-Stage Batch Automation</h1>
+        <p class="page-subtitle">
+          Discover, evaluate eligibility &amp; priority, submit approved high-priority matches safely within limits (Stage 1), then inspect the temporary batch report and choose how to handle remaining eligible jobs (Stage 2).
+        </p>
+      </div>
+      <div class="action-row">
+        <a href="/jobs/discover/" class="btn btn-secondary btn-sm">Job Discovery</a>
+        <button id="refresh-batch-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+      </div>
+    </div>
+
+    <div id="batch-recovery-banner" class="banner banner--warning hidden"></div>
+
+    <div class="summary-grid">
+      <div class="stat-card">
+        <span class="stat-label">Current Batch Status</span>
+        <span id="stat-batch-status" class="stat-value">Idle</span>
+        <span id="stat-batch-meta" class="stat-meta">No active temporary batch</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Daily Quota (IST)</span>
+        <span id="stat-daily-quota" class="stat-value">0 / 15</span>
+        <span id="stat-quota-meta" class="stat-meta">Daily application attempts remaining</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Confirmed vs Uncertain</span>
+        <span id="stat-confirmed-uncertain" class="stat-value">0 / 0</span>
+        <span id="stat-outcome-meta" class="stat-meta">Verified confirmations / needs inspection</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Remaining Eligible</span>
+        <span id="stat-remaining-count" class="stat-value">0</span>
+        <span id="stat-remaining-meta" class="stat-meta">Awaiting Stage 2 user decision</span>
+      </div>
+    </div>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Start Stage 1 Batch</h2>
+          <p class="muted">Discovery uses your configured sources; ineligible and unknown eligibility jobs are automatically excluded.</p>
+        </div>
+        <div class="action-row">
+          <button id="start-batch-btn" type="button" class="btn btn-primary">Start Batch</button>
+          <button id="cancel-batch-btn" type="button" class="btn btn-secondary btn-sm hidden">Cancel Batch</button>
+          <button id="clear-batch-btn" type="button" class="btn btn-secondary btn-sm hidden">Clear Finished Batch</button>
+        </div>
+      </div>
+      <div class="form-grid" style="margin-bottom: 0.75rem;">
+        <div>
+          <span class="meta-kv-label" style="margin-bottom: 0.4rem;">Sources for this batch</span>
+          <div id="batch-source-pills" class="pill-group"></div>
+        </div>
+        <div>
+          <label class="checkbox-row" style="margin-top: 0.5rem;">
+            <input id="auto-auth-stage-1-chk" type="checkbox">
+            Auto-authorize ready, non-sensitive Stage 1 rule matches (sensitive declarations always require manual preparation review)
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section id="current-batch-panel" class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Temporary Batch Progress &amp; Report</h2>
+          <p id="batch-lifecycle-note" class="muted">Operational batch results expire automatically and never create a persistent application history archive.</p>
+        </div>
+        <span id="batch-stage-badge" class="badge">Idle</span>
+      </div>
+
+      <div id="batch-empty-state" class="empty-state">
+        No temporary batch report is currently active. Configure rules below and click "Start Batch" to run Stage 1.
+      </div>
+
+      <div id="batch-report-body" class="hidden">
+        <div id="batch-counts-grid" class="summary-grid" style="margin-bottom: 1rem;"></div>
+
+        <div id="uncertain-alert-section" class="panel hidden" style="margin-bottom: 1rem; border-color: #f59e0b;">
+          <div class="section-header">
+            <div>
+              <h3>Uncertain Submissions — Manual Verification Required</h3>
+              <p class="muted">Retry is blocked automatically so no duplicate submission can occur. Verify the destination portal or email before resolving on the preparation page.</p>
+            </div>
+          </div>
+          <div id="uncertain-jobs-list" class="stack-form"></div>
+        </div>
+
+        <div id="pending-approval-section" class="panel hidden" style="margin-bottom: 1rem;">
+          <div class="section-header">
+            <div>
+              <h3>Pending Approval &amp; Intervention Items</h3>
+              <p class="muted">Review answers, tailored resumes, portal reconnection, or individual sensitive declarations before authorizing submission.</p>
+            </div>
+          </div>
+          <div id="pending-approval-list" class="stack-form"></div>
+        </div>
+
+        <div id="stage-2-panel" class="panel hidden" style="margin-bottom: 1rem;">
+          <div class="section-header">
+            <div>
+              <h3>Stage 2 — Remaining Eligible Jobs</h3>
+              <p class="muted">Select remaining eligible jobs to apply to, apply to all remaining, or skip them. Fresh eligibility, preparation, hashes, sensitive approvals, portal sessions, and daily limits are revalidated before executing.</p>
+            </div>
+            <div class="action-row">
+              <button id="apply-all-remaining-btn" type="button" class="btn btn-primary btn-sm">Apply to All Remaining</button>
+              <button id="apply-selected-remaining-btn" type="button" class="btn btn-secondary btn-sm">Apply to Selected</button>
+              <button id="skip-remaining-btn" type="button" class="btn btn-secondary btn-sm">Skip Remaining</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th><input id="select-all-remaining-chk" type="checkbox" aria-label="Select all remaining jobs"></th>
+                  <th>Role</th>
+                  <th>Company</th>
+                  <th>Score</th>
+                  <th>Priority</th>
+                  <th>Destination</th>
+                  <th>Preparation</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="remaining-jobs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="form-grid" style="margin-bottom: 1rem;">
+          <div class="panel">
+            <h3>Confirmed &amp; Failed Outcomes</h3>
+            <div id="execution-outcomes-list" class="stack-form"></div>
+          </div>
+          <div class="panel">
+            <h3>Discovery Source Status</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Source</th>
+                    <th>Status</th>
+                    <th>Retrieved</th>
+                    <th>Duplicates</th>
+                    <th>Details</th>
+                  </tr>
+                </thead>
+                <tbody id="batch-sources-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="section-header">
+            <h3>Excluded &amp; Skipped Jobs (With Reasons)</h3>
+            <span id="skipped-summary-label" class="muted"></span>
+          </div>
+          <div id="skipped-empty" class="empty-state hidden">No jobs were skipped or excluded in this batch.</div>
+          <div id="skipped-table-wrap" class="table-wrap hidden">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Job</th>
+                  <th>Company</th>
+                  <th>Outcome</th>
+                  <th>Reason</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="skipped-jobs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-header">
+        <div>
+          <h2>Batch Selection, Limits &amp; Schedule Rules</h2>
+          <p class="muted">All execution limits and destination restrictions are enforced on the server before queuing any submission. Location never alters score or priority.</p>
+        </div>
+      </div>
+      <form id="batch-rules-form" class="stack-form">
+        <div class="form-grid">
+          <label>
+            Minimum suitability score (0–100)
+            <input type="number" name="min_suitability_score" min="0" max="100" step="1" required>
+          </label>
+          <label>
+            Max applications per batch stage
+            <input type="number" name="max_applications_per_batch" min="1" max="100" required>
+          </label>
+          <label>
+            Max applications per day (IST)
+            <input type="number" name="max_applications_per_day" min="1" max="200" required>
+          </label>
+          <label>
+            Max concurrent executions
+            <input type="number" name="max_concurrent_executions" min="1" max="5" required>
+          </label>
+          <label>
+            Schedule interval
+            <select name="schedule_interval_minutes">
+              <option value="60">Every 1 hour</option>
+              <option value="360">Every 6 hours</option>
+              <option value="720">Every 12 hours</option>
+              <option value="1440">Every 24 hours</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="form-grid">
+          <div>
+            <span class="meta-kv-label" style="margin-bottom: 0.4rem;">Stage 1 eligible priority levels</span>
+            <div class="pill-group">
+              <label class="checkbox-row"><input type="checkbox" name="allowed_priorities" value="high"> High</label>
+              <label class="checkbox-row"><input type="checkbox" name="allowed_priorities" value="medium"> Medium</label>
+              <label class="checkbox-row"><input type="checkbox" name="allowed_priorities" value="low"> Low</label>
+            </div>
+          </div>
+          <div>
+            <span class="meta-kv-label" style="margin-bottom: 0.4rem;">Allowed automation destinations</span>
+            <div class="pill-group">
+              <label class="checkbox-row"><input type="checkbox" name="allowed_destinations" value="greenhouse"> Greenhouse (Supported)</label>
+              <label class="checkbox-row"><input type="checkbox" name="allowed_destinations" value="lever"> Lever (Supported)</label>
+              <label class="checkbox-row"><input type="checkbox" name="allowed_destinations" value="company_portal"> Company Career Portals (Assisted)</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack-form">
+          <label class="checkbox-row">
+            <input type="checkbox" name="require_user_authorization">
+            Require explicit user authorization per job (when checked, Stage 1 prepares jobs as pending approval unless authorized at launch)
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" name="schedule_enabled">
+            Enable automatic scheduled batch discovery &amp; Stage 1 processing
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" name="run_ai_evaluation">
+            Use AI enhancement during Phase 8 batch evaluations (otherwise deterministic rule matching saves AI quota)
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" name="run_ai_answers">
+            Allow AI drafting for missing open-ended answers during Stage 1 preparation
+          </label>
+        </div>
+
+        <div class="section-header">
+          <span id="next-scheduled-label" class="muted">Scheduled batch automation paused.</span>
+          <button id="save-rules-btn" type="submit" class="btn btn-primary btn-sm">Save Batch Rules</button>
+        </div>
+      </form>
+    </section>
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/jobs_batches.js' %}?v=1"></script>
+{% endblock %}

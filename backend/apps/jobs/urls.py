@@ -25,6 +25,18 @@ from .preparation_views import (
     JobResumeRecommendationView,
     JobTailoredResumeListCreateView,
 )
+from .batch_views import (
+    BatchApplyAllView,
+    BatchApplySelectedView,
+    BatchCancelView,
+    BatchCurrentCreateView,
+    BatchCurrentDetailView,
+    BatchDetailView,
+    BatchRemainingListView,
+    BatchReportView,
+    BatchRulesView,
+    BatchSkipRemainingView,
+)
 
 urlpatterns = [
     path("analyses/", JobDescriptionAnalysisListCreateView.as_view(), name="job-analysis-list-create"),
@@ -48,4 +60,14 @@ urlpatterns = [
     path("discovered/<uuid:job_id>/", CanonicalJobDetailView.as_view(), name="discovered-job-detail"),
     path("discovered/<uuid:job_id>/sources/", CanonicalJobSourcesView.as_view(), name="discovered-job-sources"),
     path("discovered/<uuid:job_id>/refresh/", CanonicalJobRefreshView.as_view(), name="discovered-job-refresh"),
+    path("batches/rules/", BatchRulesView.as_view(), name="batch-rules"),
+    path("batches/current/", BatchCurrentDetailView.as_view(), name="batch-current"),
+    path("batches/", BatchCurrentCreateView.as_view(), name="batch-current-create"),
+    path("batches/<uuid:batch_id>/", BatchDetailView.as_view(), name="batch-detail"),
+    path("batches/<uuid:batch_id>/report/", BatchReportView.as_view(), name="batch-report"),
+    path("batches/<uuid:batch_id>/remaining/", BatchRemainingListView.as_view(), name="batch-remaining"),
+    path("batches/<uuid:batch_id>/apply-all/", BatchApplyAllView.as_view(), name="batch-apply-all"),
+    path("batches/<uuid:batch_id>/apply-selected/", BatchApplySelectedView.as_view(), name="batch-apply-selected"),
+    path("batches/<uuid:batch_id>/skip-remaining/", BatchSkipRemainingView.as_view(), name="batch-skip-remaining"),
+    path("batches/<uuid:batch_id>/cancel/", BatchCancelView.as_view(), name="batch-cancel"),
 ]

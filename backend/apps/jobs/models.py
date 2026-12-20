@@ -989,3 +989,280 @@ class ApplicationExecution(models.Model):
 
     def __str__(self) -> str:
         return f"ApplicationExecution {self.canonical_job_id} ({self.status})"
+
+
+def default_batch_allowed_priorities() -> list[str]:
+    return ["high"]
+
+
+def default_batch_allowed_destinations() -> list[str]:
+    return ["greenhouse", "lever"]
+
+
+class BatchAutomationRule(models.Model):
+    """Per-user configurable thresholds, limits, and scheduling rules for two-stage batch runs."""
+
+    ALLOWED_PRIORITY_VALUES = ("high", "medium", "low")
+    SUPPORTED_DESTINATION_VALUES = ("greenhouse", "lever", "company_portal")
+    MIN_INTERVAL_MINUTES = 60
+    MAX_INTERVAL_MINUTES = 10080
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="batch_rule",
+    )
+    min_suitability_score = models.FloatField(default=60.0)
+    allowed_priorities = models.JSONField(default=default_batch_allowed_priorities)
+    max_applications_per_batch = models.PositiveIntegerField(default=10)
+    max_applications_per_day = models.PositiveIntegerField(default=15)
+    max_concurrent_executions = models.PositiveIntegerField(default=2)
+    allowed_destinations = models.JSONField(default=default_batch_allowed_destinations)
+    require_user_authorization = models.BooleanField(default=True)
+
+    schedule_enabled = models.BooleanField(default=False)
+    schedule_interval_minutes = models.PositiveIntegerField(default=1440)
+    enabled_sources = models.JSONField(default=list)
+    run_ai_evaluation = models.BooleanField(default=False)
+    run_ai_answers = models.BooleanField(default=False)
+
+    last_batch_at = models.DateTimeField(null=True, blank=True)
+    next_batch_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self) -> str:
+        return f"BatchAutomationRule ({self.user_id})"
+
+
+class DailyBatchQuota(models.Model):
+    """Ephemeral per-user daily submission counter without storing job or application history."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="daily_batch_quotas",
+    )
+    quota_date = models.DateField()
+    attempts_count = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "quota_date"], name="unique_daily_batch_quota"),
+        ]
+
+    def __str__(self) -> str:
+        return f"DailyBatchQuota {self.user_id} {self.quota_date}: {self.attempts_count}"
+
+
+class ApplicationBatch(models.Model):
+    """Temporary operational batch run spanning discovery, evaluation, and two-stage execution."""
+
+    TRIGGER_MANUAL = "manual"
+    TRIGGER_SCHEDULED = "scheduled"
+    TRIGGER_CHOICES = [
+        (TRIGGER_MANUAL, "Manual"),
+        (TRIGGER_SCHEDULED, "Scheduled"),
+    ]
+
+    STATUS_PENDING = "pending"
+    STATUS_DISCOVERING = "discovering"
+    STATUS_EVALUATING = "evaluating"
+    STATUS_EXECUTING_STAGE_1 = "executing_stage_1"
+    STATUS_STAGE_2_READY = "stage_2_ready"
+    STATUS_EXECUTING_STAGE_2 = "executing_stage_2"
+    STATUS_COMPLETED = "completed"
+    STATUS_PARTIAL = "partial"
+    STATUS_FAILED = "failed"
+    STATUS_CANCELLED = "cancelled"
+
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_DISCOVERING, "Discovering"),
+        (STATUS_EVALUATING, "Evaluating"),
+        (STATUS_EXECUTING_STAGE_1, "Executing Stage 1"),
+        (STATUS_STAGE_2_READY, "Stage 2 Decision Pending"),
+        (STATUS_EXECUTING_STAGE_2, "Executing Stage 2"),
+        (STATUS_COMPLETED, "Completed"),
+        (STATUS_PARTIAL, "Completed with Warnings"),
+        (STATUS_FAILED, "Failed"),
+        (STATUS_CANCELLED, "Cancelled"),
+    ]
+
+    ACTIVE_STATUSES = {
+        STATUS_PENDING,
+        STATUS_DISCOVERING,
+        STATUS_EVALUATING,
+        STATUS_EXECUTING_STAGE_1,
+        STATUS_EXECUTING_STAGE_2,
+    }
+    TERMINAL_STATUSES = {
+        STATUS_COMPLETED,
+        STATUS_PARTIAL,
+        STATUS_FAILED,
+        STATUS_CANCELLED,
+    }
+
+    DECISION_NONE = ""
+    DECISION_APPLY_ALL = "apply_all"
+    DECISION_APPLY_SELECTED = "apply_selected"
+    DECISION_SKIP = "skip"
+    DECISION_CHOICES = [
+        (DECISION_NONE, "Undecided"),
+        (DECISION_APPLY_ALL, "Apply to all remaining"),
+        (DECISION_APPLY_SELECTED, "Apply to selected remaining"),
+        (DECISION_SKIP, "Skip remaining"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="application_batches",
+    )
+    discovery_run = models.ForeignKey(
+        DiscoveryRun,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="batches",
+    )
+    trigger_type = models.CharField(max_length=16, choices=TRIGGER_CHOICES, default=TRIGGER_MANUAL)
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=STATUS_PENDING)
+    sources_requested = models.JSONField(default=list)
+    rules_snapshot = models.JSONField(default=dict)
+
+    total_listings_retrieved = models.PositiveIntegerField(default=0)
+    duplicate_listings_count = models.PositiveIntegerField(default=0)
+    stage_1_auto_authorized = models.BooleanField(default=False)
+
+    stage_2_decision = models.CharField(max_length=24, choices=DECISION_CHOICES, blank=True, default=DECISION_NONE)
+    stage_2_decided_at = models.DateTimeField(null=True, blank=True)
+
+    cancel_requested = models.BooleanField(default=False)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    error_message = models.CharField(max_length=255, blank=True)
+
+    started_at = models.DateTimeField(null=True, blank=True)
+    stage_1_completed_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["user", "status"], name="abatch_user_status_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"ApplicationBatch {self.id} ({self.status})"
+
+
+class ApplicationBatchItem(models.Model):
+    """Temporary per-job state inside one ApplicationBatch, preventing double-counting across sources."""
+
+    DISCOVERY_NEW = "new"
+    DISCOVERY_UPDATED = "updated"
+    DISCOVERY_DUPLICATE = "duplicate"
+    DISCOVERY_OUTCOME_CHOICES = [
+        (DISCOVERY_NEW, "New"),
+        (DISCOVERY_UPDATED, "Updated"),
+        (DISCOVERY_DUPLICATE, "Duplicate"),
+    ]
+
+    BUCKET_EXCLUDED = "excluded"
+    BUCKET_STAGE_1 = "stage_1"
+    BUCKET_REMAINING = "remaining"
+    BUCKET_STAGE_2 = "stage_2"
+    BUCKET_CHOICES = [
+        (BUCKET_EXCLUDED, "Excluded"),
+        (BUCKET_STAGE_1, "Stage 1"),
+        (BUCKET_REMAINING, "Remaining"),
+        (BUCKET_STAGE_2, "Stage 2"),
+    ]
+
+    STATE_DISCOVERED = "discovered"
+    STATE_EVALUATED = "evaluated"
+    STATE_EXCLUDED = "excluded"
+    STATE_REMAINING = "remaining"
+    STATE_PENDING_APPROVAL = "pending_approval"
+    STATE_QUEUED = "queued"
+    STATE_EXECUTING = "executing"
+    STATE_CONFIRMED = "confirmed"
+    STATE_FAILED = "failed"
+    STATE_UNCERTAIN = "uncertain"
+    STATE_SKIPPED = "skipped"
+
+    STATE_CHOICES = [
+        (STATE_DISCOVERED, "Discovered"),
+        (STATE_EVALUATED, "Evaluated"),
+        (STATE_EXCLUDED, "Excluded"),
+        (STATE_REMAINING, "Remaining"),
+        (STATE_PENDING_APPROVAL, "Pending approval"),
+        (STATE_QUEUED, "Queued"),
+        (STATE_EXECUTING, "Executing"),
+        (STATE_CONFIRMED, "Confirmed"),
+        (STATE_FAILED, "Failed"),
+        (STATE_UNCERTAIN, "Uncertain"),
+        (STATE_SKIPPED, "Skipped"),
+    ]
+
+    ACTIVE_ITEM_STATES = {STATE_QUEUED, STATE_EXECUTING}
+    PROTECTED_ITEM_STATES = {STATE_QUEUED, STATE_EXECUTING, STATE_UNCERTAIN}
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    batch = models.ForeignKey(ApplicationBatch, on_delete=models.CASCADE, related_name="items")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="batch_items")
+    canonical_job = models.ForeignKey(CanonicalJob, on_delete=models.CASCADE, related_name="batch_items")
+    evaluation = models.ForeignKey(JobEvaluation, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    preparation = models.ForeignKey(
+        ApplicationPreparation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    execution = models.ForeignKey(
+        ApplicationExecution,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+
+    discovery_outcome = models.CharField(
+        max_length=16,
+        choices=DISCOVERY_OUTCOME_CHOICES,
+        default=DISCOVERY_NEW,
+    )
+    sightings_count = models.PositiveIntegerField(default=1)
+
+    eligibility_status = models.CharField(max_length=16, default="unknown")
+    suitability_score = models.FloatField(null=True, blank=True)
+    priority_category = models.CharField(max_length=20, default="not_actionable")
+
+    stage_bucket = models.CharField(max_length=16, choices=BUCKET_CHOICES, default=BUCKET_REMAINING)
+    state = models.CharField(max_length=24, choices=STATE_CHOICES, default=STATE_DISCOVERED)
+    skip_reason = models.CharField(max_length=64, blank=True, default="")
+    skip_detail = models.CharField(max_length=255, blank=True, default="")
+    confirmation_reference = models.CharField(max_length=120, blank=True, default="")
+    execution_stage = models.CharField(max_length=32, blank=True, default="")
+    retry_blocked = models.BooleanField(default=False)
+    daily_quota_reserved = models.BooleanField(default=False)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["batch", "canonical_job"], name="unique_job_per_batch"),
+        ]
+        indexes = [
+            models.Index(fields=["batch", "state"], name="abitem_batch_state_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"ApplicationBatchItem {self.canonical_job_id} ({self.state})"

@@ -27,6 +27,7 @@ class FoundationTests(TestCase):
             ("/profile/", "/static/js/profile.js"),
             ("/resumes/", "/static/js/resumes.js"),
             ("/jobs/discover/", "/static/js/jobs_discover.js"),
+            ("/jobs/batches/", "/static/js/jobs_batches.js"),
             ("/jobs/analyze/", "/static/js/job_analysis.js"),
             ("/preferences/", "/static/js/preferences.js"),
             ("/portals/", "/static/js/portals.js"),

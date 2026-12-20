@@ -2,7 +2,7 @@
 
 Job discovery, fit evaluation, and application automation platform built as a modular Django monolith with isolated background and browser workers.
 
-Current status: **Phase 10 (Application Submission & Verification)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing and Resume Intelligence, Job Preferences, encrypted Portal Connection and Portal Resume State management, a centralized Gemini/Groq AI service, structured Job Description Analysis, source-modular Job Discovery, candidate-job eligibility/suitability/priority scoring, job-specific resume recommendation and preparation, hash-bound execution authorization, isolated Playwright execution (`browser_worker/`), and strict submission verification without persistent application history.
+Current status: **Phase 11 (Two-Stage Batch Automation & Reporting)**. Includes email OTP authentication, Candidate Profile management, Resume Library with background PDF/DOCX processing and Resume Intelligence, Job Preferences, encrypted Portal Connection and Portal Resume State management, a centralized Gemini/Groq AI service, structured Job Description Analysis, source-modular Job Discovery, candidate-job eligibility/suitability/priority scoring, job-specific resume recommendation and preparation, hash-bound execution authorization, isolated Playwright execution (`browser_worker/`), strict submission verification, and two-stage batch orchestration & reporting (`/jobs/batches/`) without persistent application history.
 
 ## Stack
 
@@ -31,6 +31,7 @@ HireFlow/
 ├── docs/
 │   ├── APPLICATION_EXECUTION.md
 │   ├── APPLICATION_PREPARATION.md
+│   ├── BATCH_AUTOMATION.md
 │   ├── DISCOVERY_AND_CONNECTORS.md
 │   ├── EVALUATION_AND_SCORING.md
 │   └── SETUP.md
@@ -90,7 +91,7 @@ HireFlow/
    python backend/manage.py runserver
    ```
 
-   Verify `http://127.0.0.1:8000/` (Overview), `/login/`, `/profile/`, `/resumes/`, `/jobs/discover/`, `/jobs/analyze/`, `/preferences/`, `/portals/`, `/ai/`, and `/api/health/`.
+   Verify `http://127.0.0.1:8000/` (Overview), `/login/`, `/profile/`, `/resumes/`, `/jobs/discover/`, `/jobs/batches/`, `/jobs/analyze/`, `/preferences/`, `/portals/`, `/ai/`, and `/api/health/`.
 
 5. **Start isolated Redis and Celery:**
 
@@ -116,7 +117,7 @@ HireFlow/
    python browser_worker/verify_setup.py
    ```
 
-## Phase 6–10 Features
+## Phase 6–11 Features
 
 - **Resume Intelligence (`/resumes/`):** Runs AI analysis on extracted resume text (via Celery and the central `AIService`), separating explicit findings, AI observations, and unverified profile comparison highlights (`matching`, `missing from profile`, `absent from resume`, `conflicts`, `clarifications`).
 - **Job Description Analysis (`/jobs/analyze/`):** Extracts structured requirements from pasted or connector-supplied job descriptions (`mandatory`, `preferred`, `informational`, `unknown`) with supporting evidence quotes, deduplicates repeated descriptions per user, and preserves missing details as `unknown`.
@@ -124,6 +125,7 @@ HireFlow/
 - **Eligibility, Suitability & Application Priority Scoring (`/jobs/discover/`):** Independently evaluates mandatory eligibility (`eligible`, `ineligible`, `unknown`), 11-factor normalized suitability scores with completeness/provisional indicators, verified evidence citations, and location-free application priority (`high`, `medium`, `low`, `not_actionable`). See [docs/EVALUATION_AND_SCORING.md](docs/EVALUATION_AND_SCORING.md).
 - **Resume Selection & Application Preparation (`/jobs/<id>/prepare/`):** Recommends the strongest processed library resume for each role (excluding location), tracks portal profile resume state separately with user confirmation (`/portals/`), generates optional verifiable tailored resume proposals requiring approval before download, maps verified profile fields and sensitive declarations, and drafts grounded screening answers with strict readiness gates. See [docs/APPLICATION_PREPARATION.md](docs/APPLICATION_PREPARATION.md).
 - **Application Submission & Verification (`/jobs/<id>/prepare/`):** Revalidates Phase 9 readiness, binds authorization to an exact SHA-256 content hash (invalidating approval on any material edit), dispatches isolated Playwright execution via `browser_worker/` (supporting public Greenhouse/Lever ATS forms and conditional employer forms while honestly refusing unsupported portals), pauses cleanly on CAPTCHA/MFA/session expiry/missing fields, verifies explicit submission evidence (`confirmed`, `failed`, `uncertain`, `pending_approval`, `skipped`), blocks blind retries on uncertain outcomes, and automatically expires temporary execution records without storing persistent application history. See [docs/APPLICATION_EXECUTION.md](docs/APPLICATION_EXECUTION.md).
+- **Two-Stage Batch Automation & Reporting (`/jobs/batches/`):** Orchestrates scheduled or manual discovery, deduplication, Phase 8 filtering (excluding `ineligible` and `unknown` jobs), rule-bounded Stage 1 submissions respecting atomic daily/batch/concurrency caps, derived non-double-counted Stage 2 batch reports, Stage 2 remaining-job actions (`apply-all`, `apply-selected`, `skip-remaining`) with fresh safety/session/hash revalidation, worker crash recovery, and safe TTL cleanup protecting unresolved/uncertain records. See [docs/BATCH_AUTOMATION.md](docs/BATCH_AUTOMATION.md).
 
 ## Troubleshooting
 

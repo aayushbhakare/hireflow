@@ -38,6 +38,7 @@ urlpatterns = [
     path("portals/", TemplateView.as_view(template_name="portals.html"), name="portals-page"),
     path("ai/", TemplateView.as_view(template_name="ai.html"), name="ai-page"),
     path("jobs/discover/", TemplateView.as_view(template_name="jobs_discover.html"), name="job-discover-page"),
+    path("jobs/batches/", TemplateView.as_view(template_name="jobs_batches.html"), name="job-batches-page"),
     path("jobs/<uuid:job_id>/prepare/", TemplateView.as_view(template_name="application_prepare.html"), name="job-prepare-page"),
     path("jobs/analyze/", TemplateView.as_view(template_name="job_analysis.html"), name="job-analysis-page"),
     path("api/health/", health, name="health"),

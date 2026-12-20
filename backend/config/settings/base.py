@@ -161,6 +161,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.jobs.tasks.dispatch_due_discovery_schedules_task",
         "schedule": 900.0,
     },
+    "dispatch-due-batch-automation": {
+        "task": "apps.jobs.tasks.dispatch_due_batch_runs_task",
+        "schedule": 900.0,
+    },
     "cleanup-expired-application-executions": {
         "task": "apps.jobs.tasks.cleanup_expired_executions_task",
         "schedule": 3600.0,

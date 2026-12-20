@@ -412,6 +412,9 @@ def run_source_discovery(source_result_id: str, *, enqueue_analysis_fn) -> str:
             for raw_job in filtered_jobs:
                 raw_job.description = connector.get_job_description(raw_job, connection=connection)
                 action, canonical_job, needs_analysis = upsert_normalized_job(sr.user, raw_job)
+                from .batch import record_batch_discovery_sighting
+
+                record_batch_discovery_sighting(str(sr.run_id), canonical_job, action)
                 if action == "created":
                     new_cnt += 1
                 elif action == "updated":
