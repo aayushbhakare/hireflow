@@ -11,7 +11,8 @@ HireFlow Phase 11 provides a two-stage operational batch workflow built cleanly 
    - Runs Phase 8 `run_job_evaluation` and strictly excludes `ineligible` and `unknown` jobs from automatic submission.
    - Ranks `eligible` jobs using only Phase 8 priority and suitability rules (`BatchAutomationRule`); location never alters suitability score or priority.
    - Executes top qualifying jobs up to `max_applications_per_batch` via Phase 9 preparation and Phase 10 execution within `max_applications_per_day` (`DailyBatchQuota` atomic IST lock) and `max_concurrent_executions`.
-   - Unapproved sensitive declarations (`requires_sensitive_ack`) and manual-approval items pause cleanly in `pending_approval` without auto-submitting.
+   - **Mode A (`require_user_authorization=True`, default):** Scheduled Stage 1 runs prepare ready jobs and pause them cleanly in `pending_approval` (`user_authorization_required`) so nothing submits without explicit per-job authorization.
+   - **Mode B (`require_user_authorization=False`, explicitly configured unattended mode):** Eligible high-priority packages that already satisfy every Phase 9 readiness check (and contain no pending answers, sensitive declarations, invalidated hashes, expired portal sessions, or unsupported destinations) obtain a fresh single-use SHA-256 content-hash-bound Phase 10 authorization strictly at execution time. Consumed authorizations are never reused, newly drafted unapproved answers (`STATUS_NEEDS_APPROVAL`) still pause in `pending_approval`, and sensitive declarations always pause until explicitly acknowledged on the preparation page.
 
 2. **Stage 2 (Temporary Report & Remaining Jobs Decision):**
    - Produces an exact operational report (`GET /api/jobs/batches/<id>/report/`) from actual discovery and execution records.

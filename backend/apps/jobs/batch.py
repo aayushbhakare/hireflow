@@ -784,12 +784,29 @@ def execute_batch_item(
             )
             return item, "pending_approval"
 
-        if (
-            require_explicit_reauth_after_invalidation
-            and existing_exec is not None
-            and existing_exec.failure_category == "authorization_invalidated"
-            and expected_hash.strip() != live_hash
-        ):
+        auth_hash_invalidated = (
+            existing_exec is not None
+            and (
+                existing_exec.failure_category == "authorization_invalidated"
+                or (
+                    existing_exec.is_authorized
+                    and bool(existing_exec.authorized_payload_hash)
+                    and existing_exec.authorized_payload_hash != live_hash
+                )
+            )
+        )
+        if require_explicit_reauth_after_invalidation and auth_hash_invalidated and expected_hash.strip() != live_hash:
+            if existing_exec.is_authorized:
+                ApplicationExecution.objects.filter(pk=existing_exec.pk).update(
+                    is_authorized=False,
+                    authorized_payload_hash="",
+                    authorized_at=None,
+                    sensitive_acknowledged=False,
+                    failure_category="authorization_invalidated",
+                    failure_message="Application content changed after prior authorization.",
+                    status=ApplicationExecution.STATUS_AWAITING_AUTHORIZATION,
+                    updated_at=timezone.now(),
+                )
             _set_item_outcome(
                 item,
                 state=ApplicationBatchItem.STATE_PENDING_APPROVAL,

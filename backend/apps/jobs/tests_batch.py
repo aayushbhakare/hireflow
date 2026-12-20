@@ -29,13 +29,14 @@ from .batch import (
 )
 from .connectors.base import BaseJobConnector, ConnectorCapabilities, ConnectorError, DiscoveryPage, RawDiscoveredJob
 from .evaluation import request_job_evaluation, run_job_evaluation
-from .execution import resolve_uncertain_execution
-from .execution_auth import authorize_preparation_execution, compute_execution_payload_hash
+from .execution import resolve_uncertain_execution, run_application_execution, start_application_execution
+from .execution_auth import ExecutionPreconditionError, authorize_preparation_execution, compute_execution_payload_hash
 from .execution_connectors import GreenhouseSubmissionConnector, LeverSubmissionConnector
 from .models import (
     ApplicationBatch,
     ApplicationBatchItem,
     ApplicationExecution,
+    ApplicationPreparation,
     BatchAutomationRule,
     CanonicalJob,
     DailyBatchQuota,
@@ -1068,3 +1069,265 @@ class Phase11ConcurrencySafetyTests(TransactionTestCase):
             state=ApplicationBatchItem.STATE_CONFIRMED,
         ).count()
         self.assertLessEqual(confirmed_cnt, 2)
+
+
+@override_settings(GEMINI_API_KEY="", GROQ_API_KEY="")
+class Phase11ScheduledStage1AuthTests(APITestCase):
+    """Focused verification of scheduled Stage 1 authorization modes (Mode A vs Mode B)."""
+
+    def setUp(self):
+        cache.clear()
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.storage_patch = override_settings(PRIVATE_STORAGE_ROOT=self.tmp_dir.name)
+        self.storage_patch.enable()
+
+        self.user = User.objects.create_user(email="sched.batch@example.com", password="StrongPassword!1", is_email_verified=True)
+        _create_verified_profile(self.user)
+        DiscoverySchedule.objects.create(user=self.user, run_ai_analysis=True)
+        self.resume = _create_resume(
+            self.user,
+            title="Scheduled Verified Resume",
+            raw_text="Aayush Engineer Python Django PostgreSQL FinScale Corp B.Tech Computer Science",
+            skills=["Python", "Django", "PostgreSQL", "Docker"],
+            is_preferred=True,
+        )
+        from apps.resumes.storage import LocalResumeStorage
+
+        LocalResumeStorage(self.tmp_dir.name).save(
+            self.resume.storage_key,
+            b"%PDF-1.4\nValid verified PDF resume bytes",
+            "application/pdf",
+        )
+
+    def tearDown(self):
+        self.storage_patch.disable()
+        self.tmp_dir.cleanup()
+
+    def test_mode_a_scheduled_requires_explicit_user_authorization(self):
+        raw_ready = _make_raw_job("remotive", "sched-a-1", "Senior Backend Engineer", company="SchedAuthCo")
+        job_ready = _seed_ready_discovered_job(self.user, raw_ready, resume=self.resume, storage_root=self.tmp_dir.name)
+        BatchAutomationRule.objects.create(
+            user=self.user,
+            schedule_enabled=True,
+            schedule_interval_minutes=120,
+            enabled_sources=["remotive"],
+            require_user_authorization=True,
+            next_batch_at=timezone.now() - timedelta(minutes=2),
+        )
+        conn = _FakeDiscoveryConnector("remotive", [raw_ready])
+
+        with (
+            patch("apps.jobs.tasks.enqueue_batch_pipeline") as enq_mock,
+            patch("apps.jobs.discovery.get_connector", return_value=conn),
+        ):
+            dispatched = dispatch_due_batch_runs_task.run()
+            self.assertEqual(dispatched, 1)
+            enq_mock.assert_called_once()
+            batch = ApplicationBatch.objects.get(user=self.user)
+            self.assertEqual(batch.trigger_type, ApplicationBatch.TRIGGER_SCHEDULED)
+            self.assertFalse(batch.stage_1_auto_authorized)
+            run_batch_stage_1(str(batch.id), runner=_ok_submit_runner)
+
+        report = build_batch_report(batch)
+        self.assertEqual(report["applications_confirmed"], 0)
+        self.assertEqual(report["applications_pending_approval"], 1)
+        self.assertEqual(report["pending_approval_jobs"][0]["reason"], "user_authorization_required")
+        self.assertEqual(ApplicationExecution.objects.filter(canonical_job=job_ready).count(), 0)
+
+        # After user explicitly authorizes on Preparation page, next execution succeeds!
+        prep = ApplicationPreparation.objects.get(user=self.user, canonical_job=job_ready)
+        live_hash = compute_execution_payload_hash(prep)
+        ex = authorize_preparation_execution(prep, expected_content_hash=live_hash)
+        from .execution import start_application_execution
+
+        start_application_execution(prep, expected_content_hash=live_hash)
+        with patch.object(GreenhouseSubmissionConnector, "check_job_availability", return_value=(True, "")):
+            run_application_execution(str(ex.id), runner=_ok_submit_runner)
+        ex.refresh_from_db()
+        self.assertEqual(ex.status, ApplicationExecution.STATUS_CONFIRMED)
+        self.assertFalse(ex.is_authorized)
+        self.assertEqual(ex.authorized_payload_hash, "")
+
+    def test_mode_b_unattended_scheduled_safety_and_fresh_hash_auth(self):
+        rule = BatchAutomationRule.objects.create(
+            user=self.user,
+            schedule_enabled=True,
+            schedule_interval_minutes=120,
+            enabled_sources=["remotive", "linkedin"],
+            allowed_destinations=["greenhouse", "lever", "company_portal"],
+            max_applications_per_batch=5,
+            max_applications_per_day=5,
+            max_concurrent_executions=2,
+            require_user_authorization=False,
+            next_batch_at=timezone.now() - timedelta(minutes=2),
+        )
+
+        # 1. Valid non-sensitive READY high-priority job -> must obtain fresh single-use auth & confirm
+        raw_ok = _make_raw_job("remotive", "sb-ok", "Senior Backend Engineer", company="AutoOkCo")
+        job_ok = _seed_ready_discovered_job(self.user, raw_ok, resume=self.resume, storage_root=self.tmp_dir.name)
+
+        # 2. Brand-new unreviewed job (drafted answers unapproved) -> MUST pause pending_approval
+        raw_new = _make_raw_job("remotive", "sb-new", "Senior Backend Engineer", company="AutoNewCo")
+        _seed_structured_analysis(self.user, raw_new)
+
+        # 3. Individually approved sensitive job WITHOUT Phase 10 sensitive_acknowledged -> MUST pause
+        raw_sens = _make_raw_job(
+            "remotive",
+            "sb-sens",
+            "Senior Backend Engineer",
+            company="AutoSensCo",
+            description=(
+                "Hiring Senior Backend Engineer at AutoSensCo. Build APIs and services. "
+                "Mandatory required skills: Python, Django, PostgreSQL. Requires Bachelor CS and 2+ yrs exp. "
+                "Requires visa sponsorship confirmation."
+            ),
+        )
+        job_sens = _seed_ready_discovered_job(self.user, raw_sens, resume=self.resume, storage_root=self.tmp_dir.name)
+
+        # 4. Pre-authorized job whose authorized_payload_hash drifted without signal -> MUST invalidate & pause
+        raw_drift = _make_raw_job("remotive", "sb-drift", "Senior Backend Engineer", company="AutoDriftCo")
+        job_drift = _seed_ready_discovered_job(self.user, raw_drift, resume=self.resume, storage_root=self.tmp_dir.name)
+        prep_drift = ApplicationPreparation.objects.get(user=self.user, canonical_job=job_drift)
+        live_drift_hash = compute_execution_payload_hash(prep_drift)
+        ex_drift = authorize_preparation_execution(prep_drift, expected_content_hash=live_drift_hash)
+        # Simulate direct DB drift in authorized_payload_hash (bypassing signal)
+        ApplicationExecution.objects.filter(pk=ex_drift.pk).update(authorized_payload_hash="f" * 64)
+
+        # 5. Expired portal session on company_portal -> MUST pause cleanly
+        PortalConnection.objects.create(
+            user=self.user,
+            portal="company_portal",
+            portal_url="https://careers.example.com/apply",
+            status=PortalConnection.STATUS_EXPIRED,
+        )
+        raw_exp = _make_raw_job(
+            "remotive",
+            "sb-exp",
+            "Senior Backend Engineer",
+            company="AutoExpCo",
+            app_url="https://careers.example.com/apply/77",
+        )
+        CanonicalJob_exp = _seed_ready_discovered_job(self.user, raw_exp, resume=self.resume, storage_root=self.tmp_dir.name)
+        CanonicalJob.objects.filter(pk=CanonicalJob_exp.pk).update(
+            destination_type=CanonicalJob.DEST_EMPLOYER_CAREER,
+            destination_source="company_portal",
+            destination_connector="company_portal",
+        )
+
+        # 6. Unsupported LinkedIn job -> MUST skip cleanly
+        raw_unsupp = _make_raw_job(
+            "linkedin",
+            "sb-li",
+            "Senior Backend Engineer",
+            company="AutoUnsuppCo",
+            app_url="https://www.linkedin.com/jobs/view/9876",
+        )
+        _seed_ready_discovered_job(self.user, raw_unsupp, resume=self.resume, storage_root=self.tmp_dir.name)
+
+        connectors = {
+            "remotive": _FakeDiscoveryConnector("remotive", [raw_ok, raw_new, raw_sens, raw_drift, raw_exp]),
+            "linkedin": _FakeDiscoveryConnector("linkedin", [raw_unsupp]),
+        }
+
+        with (
+            patch("apps.jobs.tasks.enqueue_batch_pipeline"),
+            patch("apps.jobs.discovery.get_connector", side_effect=lambda k: connectors[k]),
+            patch.object(GreenhouseSubmissionConnector, "check_job_availability", return_value=(True, "")),
+            patch(
+                "apps.jobs.network._resolve_public_targets",
+                side_effect=lambda u: (u, __import__("urllib.parse").parse.urlsplit(u).hostname or "example.com", [("93.184.215.14", 2)]),
+            ),
+        ):
+            self.assertEqual(dispatch_due_batch_runs_task.run(), 1)
+            batch = ApplicationBatch.objects.get(user=self.user)
+            run_batch_stage_1(str(batch.id), runner=_ok_submit_runner)
+
+        report = build_batch_report(batch)
+        self.assertEqual(report["applications_confirmed"], 1)
+        self.assertEqual(report["confirmed_jobs"][0]["canonical_job_id"], str(job_ok.id))
+
+        # Verify single-use authorization on confirmed job was consumed and cannot be reused!
+        ex_ok = ApplicationExecution.objects.get(canonical_job=job_ok)
+        self.assertFalse(ex_ok.is_authorized)
+        self.assertEqual(ex_ok.authorized_payload_hash, "")
+        self.assertEqual(ex_ok.execution_attempt_count, 1)
+        with self.assertRaises(ExecutionPreconditionError):
+            start_application_execution(ex_ok.preparation)
+
+        # Verify sensitive, new/unreviewed, hash-drifted, and expired portal session ALL paused in pending_approval
+        pending_by_job = {p["canonical_job_id"]: p["reason"] for p in report["pending_approval_jobs"]}
+        self.assertEqual(pending_by_job[str(job_sens.id)], "sensitive_acknowledgment_required")
+        self.assertEqual(pending_by_job[str(job_drift.id)], "authorization_invalidated")
+        self.assertEqual(pending_by_job[str(CanonicalJob_exp.id)], "portal_session_expired")
+        self.assertEqual(report["applications_pending_approval"], 4)  # + AutoNewCo (preparation_not_ready)
+        ex_drift.refresh_from_db()
+        self.assertFalse(ex_drift.is_authorized)
+        self.assertEqual(ex_drift.failure_category, "authorization_invalidated")
+
+        # Unsupported destination skipped honestly
+        self.assertEqual(report["skipped_reason_counts"].get("unsupported_destination"), 1)
+
+        # Daily quota & concurrency check on a second scheduled dispatch + uncertain protection:
+        # First mark AutoOkCo uncertain manually to test scheduled uncertain protection!
+        ApplicationExecution.objects.filter(pk=ex_ok.pk).update(
+            status=ApplicationExecution.STATUS_UNCERTAIN,
+            retry_blocked=True,
+            expires_at=None,
+        )
+        rule.refresh_from_db()
+        rule.next_batch_at = timezone.now() - timedelta(minutes=1)
+        rule.save(update_fields=["next_batch_at"])
+        self.assertEqual(dispatch_due_batch_runs_task.run(), 0)
+
+    def test_mode_b_scheduled_respects_daily_quota_and_active_concurrency_slot(self):
+        rule = BatchAutomationRule.objects.create(
+            user=self.user,
+            schedule_enabled=True,
+            schedule_interval_minutes=120,
+            enabled_sources=["remotive"],
+            max_applications_per_batch=5,
+            max_applications_per_day=2,
+            max_concurrent_executions=1,
+            require_user_authorization=False,
+            next_batch_at=timezone.now() - timedelta(minutes=2),
+        )
+        r1 = _make_raw_job("remotive", "cap-1", "Senior Backend Engineer", company="CapOne")
+        r2 = _make_raw_job("remotive", "cap-2", "Senior Backend Engineer", company="CapTwo")
+        r3 = _make_raw_job("remotive", "cap-3", "Senior Backend Engineer", company="CapThree")
+        j1 = _seed_ready_discovered_job(self.user, r1, resume=self.resume, storage_root=self.tmp_dir.name)
+        j2 = _seed_ready_discovered_job(self.user, r2, resume=self.resume, storage_root=self.tmp_dir.name)
+        _seed_ready_discovered_job(self.user, r3, resume=self.resume, storage_root=self.tmp_dir.name)
+
+        # Consume 1 daily slot beforehand AND simulate 1 active slot blocking j2 initially
+        DailyBatchQuota.objects.create(user=self.user, quota_date=timezone.localdate(), attempts_count=1)
+        prep_other = ApplicationPreparation.objects.get(user=self.user, canonical_job=j2)
+        h2 = compute_execution_payload_hash(prep_other)
+        ex_busy = authorize_preparation_execution(prep_other, expected_content_hash=h2)
+        ex_busy.status = ApplicationExecution.STATUS_EXECUTING
+        ex_busy.started_at = timezone.now()
+        ex_busy.save()
+
+        # When ex_busy is EXECUTING, create_batch itself refuses overwriting live executions!
+        self.assertEqual(dispatch_due_batch_runs_task.run(), 0)
+        # Clear ex_busy -> only 1 daily slot left -> batch confirms 1 and leaves remaining cleanly
+        ex_busy.delete()
+        rule.refresh_from_db()
+        rule.next_batch_at = timezone.now() - timedelta(minutes=1)
+        rule.save(update_fields=["next_batch_at"])
+
+        conn = _FakeDiscoveryConnector("remotive", [r1, r2, r3])
+        with (
+            patch("apps.jobs.tasks.enqueue_batch_pipeline"),
+            patch("apps.jobs.discovery.get_connector", return_value=conn),
+            patch.object(GreenhouseSubmissionConnector, "check_job_availability", return_value=(True, "")),
+        ):
+            self.assertEqual(dispatch_due_batch_runs_task.run(), 1)
+            batch = ApplicationBatch.objects.get(user=self.user)
+            run_batch_stage_1(str(batch.id), runner=_ok_submit_runner)
+
+        report = build_batch_report(batch)
+        self.assertEqual(report["applications_confirmed"], 1)
+        self.assertEqual(report["remaining_eligible_count"], 2)
+        self.assertEqual(get_daily_quota_status(self.user)["used_today"], 2)
+        self.assertEqual(get_daily_quota_status(self.user)["remaining_today"], 0)
+        self.assertTrue(ApplicationExecution.objects.filter(canonical_job__in=[j1, j2]).exists())
