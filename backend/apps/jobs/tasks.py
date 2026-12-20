@@ -600,71 +600,31 @@ def enqueue_regenerate_answer(answer_id: str, *, use_ai: bool = True) -> None:
     transaction.on_commit(_dispatch)
 
 
-def _mark_execution_uncertain_on_abort(execution_id: str, reason: str) -> None:
-    from .execution_auth import default_execution_expiry
-    from .models import ApplicationExecution
-
-    now = timezone.now()
-    ex = ApplicationExecution.objects.filter(pk=execution_id).first()
-    if ex is None:
-        return
-    # If execution had already started executing external steps, treat worker abort/timeout conservatively as uncertain.
-    if ex.status == ApplicationExecution.STATUS_EXECUTING:
-        ApplicationExecution.objects.filter(pk=execution_id).update(
-            status=ApplicationExecution.STATUS_UNCERTAIN,
-            retry_blocked=True,
-            is_authorized=False,
-            authorized_payload_hash="",
-            authorized_at=None,
-            sensitive_acknowledged=False,
-            intervention_reason="uncertain_outcome",
-            intervention_details={"message": reason[:255]},
-            failure_category="worker_timeout_or_abort",
-            failure_message=reason[:255],
-            expires_at=default_execution_expiry(),
-            updated_at=now,
-        )
-    elif ex.status == ApplicationExecution.STATUS_QUEUED:
-        ApplicationExecution.objects.filter(pk=execution_id).update(
-            status=ApplicationExecution.STATUS_FAILED,
-            is_authorized=False,
-            authorized_payload_hash="",
-            authorized_at=None,
-            sensitive_acknowledged=False,
-            failure_category="worker_unavailable",
-            failure_message=reason[:255],
-            expires_at=default_execution_expiry(),
-            updated_at=now,
-        )
-
-
 @shared_task(
     bind=True,
     max_retries=0,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=120,
     time_limit=150,
 )
 def execute_application_task(self, execution_id: str) -> str:
-    from .execution import run_application_execution
-    from .models import ApplicationExecution
+    from .execution import recover_execution_abort, run_application_execution
 
     try:
         ex = run_application_execution(execution_id)
         return ex.status if ex is not None else "missing"
     except SoftTimeLimitExceeded:
-        _mark_execution_uncertain_on_abort(
+        return recover_execution_abort(
             execution_id,
             "Submission worker timed out; verify destination status before retrying.",
         )
-        return ApplicationExecution.STATUS_UNCERTAIN
     except Exception:
         logger.exception("Unexpected error during application execution execution_id=%s", execution_id)
-        _mark_execution_uncertain_on_abort(
+        return recover_execution_abort(
             execution_id,
             "Unexpected execution worker interruption occurred.",
         )
-        return "failed"
 
 
 def enqueue_application_execution(execution_id: str) -> None:
@@ -673,7 +633,9 @@ def enqueue_application_execution(execution_id: str) -> None:
             execute_application_task.delay(execution_id)
         except Exception:
             logger.exception("Failed to enqueue application execution execution_id=%s", execution_id)
-            _mark_execution_uncertain_on_abort(
+            from .execution import recover_execution_abort
+
+            recover_execution_abort(
                 execution_id,
                 "Background worker queue is unavailable. Verify Redis/Celery and re-authorize.",
             )

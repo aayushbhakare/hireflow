@@ -138,6 +138,107 @@ class BrowserWorkerPlaywrightTests(unittest.TestCase):
                 self.assertFalse(sens_out["submit_clicked"])
                 self.assertEqual(sens_out["error_category"], "missing_mandatory_field")
 
+                # 5. Approved consent checkbox ("Consent granted") checks cleanly and captures post-submit 500 via route
+                consent_payload = {
+                    **payload,
+                    "fields": {
+                        **payload["fields"],
+                        "background_check_consent": {
+                            "field_label": "Background Check Consent",
+                            "value": "Consent granted",
+                            "is_sensitive": True,
+                            "is_approved": True,
+                        },
+                    },
+                }
+
+                def _mock_post_500(route):
+                    req = route.request
+                    if req.url == "https://boards.greenhouse.io/acme/jobs/1/apply" and req.method == "GET":
+                        route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body="""
+                            <form id="application_form" method="POST" action="https://boards.greenhouse.io/acme/jobs/1/submit">
+                              <label for="fn">First Name *</label><input id="fn" type="text" required>
+                              <label for="bg">I consent to background check screening *</label><input id="bg" type="checkbox" required>
+                              <button type="submit">Submit Application</button>
+                            </form>
+                            """,
+                        )
+                    elif req.url == "https://boards.greenhouse.io/acme/jobs/1/submit":
+                        route.fulfill(
+                            status=500,
+                            content_type="text/html",
+                            body="<h1>Internal Server Error</h1><p>Could not render confirmation.</p>",
+                        )
+                    else:
+                        route.abort("blockedbyclient")
+
+                ctx = browser.new_context()
+                route_page = ctx.new_page()
+                route_page.route("**/*", _mock_post_500)
+                route_page.goto("https://boards.greenhouse.io/acme/jobs/1/apply", wait_until="domcontentloaded")
+                post_500_out = execute_connector_flow(route_page, consent_payload, response_status=200)
+                self.assertTrue(post_500_out["submit_clicked"])
+                self.assertEqual(post_500_out["http_status"], 500)
+                self.assertEqual(post_500_out["execution_stage"], "post_submit")
+
+                # 6. Pre-submit 422 validation failure captured post-submit cleanly via synthetic fetch/navigation
+                def _mock_post_422(route):
+                    req = route.request
+                    if req.url == "https://boards.greenhouse.io/acme/jobs/2/apply" and req.method == "GET":
+                        route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body="""
+                            <form id="application_form" method="POST" action="https://boards.greenhouse.io/acme/jobs/2/submit">
+                              <label for="fn">First Name *</label><input id="fn" type="text" required>
+                              <button type="submit">Submit Application</button>
+                            </form>
+                            """,
+                        )
+                    elif req.url == "https://boards.greenhouse.io/acme/jobs/2/submit":
+                        route.fulfill(
+                            status=422,
+                            content_type="text/html",
+                            body="<div class='error-message'>Please fix errors: Email is required.</div>",
+                        )
+                    else:
+                        route.abort("blockedbyclient")
+
+                route_page2 = ctx.new_page()
+                route_page2.route("**/*", _mock_post_422)
+                route_page2.goto("https://boards.greenhouse.io/acme/jobs/2/apply", wait_until="domcontentloaded")
+                post_422_out = execute_connector_flow(route_page2, payload, response_status=200)
+                self.assertTrue(post_422_out["submit_clicked"])
+                self.assertEqual(post_422_out["http_status"], 422)
+                self.assertTrue(any("Please fix errors" in s for s in post_422_out.get("error_signals", [])))
+
+                # 7. Verify stage_file persistence marks submit_initiated cleanly in temp stage JSON
+                with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as sf:
+                    stage_file_path = sf.name
+                try:
+                    page.set_content(
+                        """
+                        <form id="application_form">
+                          <label for="fn">First Name *</label><input id="fn" type="text" required>
+                          <button type="button" onclick="document.getElementById('application_form').innerHTML='<div id=application_confirmation>Thank you for applying!</div>';">Submit Application</button>
+                        </form>
+                        """
+                    )
+                    staged_payload = {**payload, "stage_file": stage_file_path}
+                    staged_out = execute_connector_flow(page, staged_payload, response_status=200)
+                    self.assertTrue(staged_out["submit_clicked"])
+                    with open(stage_file_path, "r", encoding="utf-8") as fh:
+                        stage_txt = fh.read()
+                    self.assertIn('"submit_clicked": true', stage_txt)
+                    self.assertIn("post_submit_completed", stage_txt)
+                finally:
+                    if os.path.exists(stage_file_path):
+                        os.unlink(stage_file_path)
+                ctx.close()
+
                 browser.close()
         finally:
             if os.path.exists(resume_path):

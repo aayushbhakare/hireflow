@@ -964,7 +964,7 @@
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                   expected_content_hash: ex.current_payload_hash,
-                  sensitive_acknowledged: sensAckBox ? sensAckBox.checked : true,
+                  sensitive_acknowledged: sensAckBox ? sensAckBox.checked : false,
                 }),
               });
               state.execution = res;
@@ -1103,7 +1103,7 @@
       );
     }
 
-    if (ex.exists && !["queued", "executing", "uncertain"].includes(ex.status)) {
+    if (ex.exists && !["queued", "executing", "uncertain", "confirmed"].includes(ex.status)) {
       actionRow.appendChild(
         el("button", {
           type: "button",

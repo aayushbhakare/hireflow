@@ -317,15 +317,22 @@ def compute_preparation_readiness(preparation: ApplicationPreparation) -> Applic
     )
 
     # 7. Application answers drafted, clarified, and approved.
+    from .application_answers import compute_answer_text_hash
+
     answers = list(ApplicationAnswer.objects.filter(preparation=preparation).order_by("display_order"))
     unready_answers: list[str] = []
     unapproved_answers: list[str] = []
     for ans in answers:
         has_text = bool(ans.effective_answer)
+        hash_mismatch = bool(
+            ans.is_approved
+            and ans.approved_text_hash
+            and ans.approved_text_hash != compute_answer_text_hash(ans.effective_answer)
+        )
         if not has_text or ans.status == ApplicationAnswer.STATUS_NEEDS_CLARIFICATION:
             missing_items.append(f"Provide/clarify answer for: {ans.question_text[:80]}")
             unready_answers.append(ans.question_key)
-        elif not ans.is_approved:
+        elif not ans.is_approved or hash_mismatch:
             label = "Approve sensitive answer" if ans.is_sensitive else "Review and approve answer"
             required_approvals.append(f"{label}: {ans.question_text[:80]}")
             unapproved_answers.append(ans.question_key)

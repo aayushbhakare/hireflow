@@ -18,14 +18,18 @@ from apps.portals.resume_state import confirm_portal_resume_state
 from apps.resumes.models import Resume
 
 from .execution import (
+    recover_execution_abort,
     resolve_uncertain_execution,
     run_application_execution,
+    skip_application_execution,
     start_application_execution,
 )
 from .execution_auth import (
     ExecutionPreconditionError,
     authorize_preparation_execution,
+    cleanup_expired_application_executions,
     compute_execution_payload_hash,
+    recover_stale_application_executions,
 )
 from .execution_connectors import (
     CompanyPortalSubmissionConnector,
@@ -33,13 +37,14 @@ from .execution_connectors import (
     LeverSubmissionConnector,
     UnsupportedSubmissionConnector,
     get_submission_connector,
+    run_browser_worker_subprocess,
 )
 from .execution_mapping import build_execution_form_bundle, interpret_unfamiliar_labels
 from .evaluation import request_job_evaluation, run_job_evaluation
-from .models import ApplicationExecution, ApplicationPreparation, CanonicalJob, JobEvaluation, TailoredResume
+from .models import ApplicationAnswer, ApplicationExecution, ApplicationPreparation, CanonicalJob, JobEvaluation, TailoredResume
 from .preparation import request_application_preparation, run_application_preparation
 from .resume_tailoring import approve_tailored_resume, run_resume_tailoring, update_tailored_resume_proposal
-from .submission_verifier import sanitize_evidence_text, verify_submission_outcome
+from .submission_verifier import extract_confirmation_reference, sanitize_evidence_text, verify_submission_outcome
 from .tasks import cleanup_expired_executions_task, execute_application_task
 from .tests_preparation import _create_job, _create_resume, _create_verified_profile
 
@@ -656,3 +661,457 @@ class Phase10ConnectorVerificationAndAPITests(APITestCase):
             r_li = run_application_execution(str(li_prep.execution.id))
             self.assertEqual(r_li.status, ApplicationExecution.STATUS_FAILED)
             self.assertEqual(r_li.failure_category, "unsupported_destination")
+
+
+@override_settings(GEMINI_API_KEY="", GROQ_API_KEY="")
+class Phase10HardeningRegressionTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.user = User.objects.create_user(email="harden@example.com", password="StrongPassword!1", is_email_verified=True)
+        _create_verified_profile(self.user)
+        self.resume = _create_resume(
+            self.user,
+            title="Hardening Python CV",
+            raw_text="Aayush Engineer Python Django PostgreSQL FinScale Corp B.Tech Computer Science",
+            skills=["Python", "Django", "PostgreSQL"],
+            experience=[{"role_title": "Senior Backend Developer", "company": "FinScale Corp"}],
+            is_preferred=True,
+        )
+        self.job = _create_job(
+            self.user,
+            title="Backend Platform Engineer",
+            destination_type=CanonicalJob.DEST_EXTERNAL_ATS,
+            destination_source="greenhouse",
+            destination_connector="company_portal",
+            location="Bengaluru",
+        )
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_sensitive_declaration_individual_approvals_value_binding_and_unrequested_safety(self):
+        with override_settings(PRIVATE_STORAGE_ROOT=self.tmp_dir.name):
+            # 1. Job requesting two sensitive declarations (visa sponsorship + background check)
+            sens_job = _create_job(
+                self.user,
+                title="Compliance Backend Engineer",
+                description=(
+                    "Hiring Python Django PostgreSQL B.Tech 2+ years engineer. "
+                    "Requires visa sponsorship disclosure and mandatory background check consent."
+                ),
+            )
+            prep = _prepare_ready_package(
+                self.user, sens_job, resume=self.resume, storage_root=self.tmp_dir.name, approve_sensitive=False
+            )
+            sens_map = {m.field_key: m for m in prep.field_mappings.filter(is_sensitive=True)}
+            self.assertTrue(sens_map["visa_sponsorship"].is_required)
+            self.assertTrue(sens_map["background_check_consent"].is_required)
+            self.assertFalse(sens_map["legal_attestation"].is_required)
+
+            # Approve ONLY visa_sponsorship; leave background_check_consent populated but UNAPPROVED.
+            visa_m = sens_map["visa_sponsorship"]
+            visa_m.display_value = "No sponsorship required"
+            visa_m.is_approved = True
+            visa_m.save(update_fields=["display_value", "is_approved", "updated_at"])
+
+            bg_m = sens_map["background_check_consent"]
+            bg_m.display_value = "Consent granted"
+            bg_m.is_approved = False
+            bg_m.save(update_fields=["display_value", "is_approved", "updated_at"])
+
+            # General sensitive_acknowledged=True MUST NOT replace individual declaration approvals!
+            with self.assertRaises(ExecutionPreconditionError) as ctx_partial:
+                authorize_preparation_execution(prep, sensitive_acknowledged=True)
+            self.assertEqual(ctx_partial.exception.code, "sensitive_declaration_unapproved")
+
+            # Also check sensitive_answer hash tamper / missing approval protection
+            bg_m.is_approved = True
+            bg_m.save(update_fields=["is_approved", "updated_at"])
+            sens_ans = prep.answers.filter(is_sensitive=True).first()
+            self.assertIsNotNone(sens_ans)
+            sens_ans.is_approved = False
+            sens_ans.save(update_fields=["is_approved", "updated_at"])
+            with self.assertRaises(ExecutionPreconditionError) as ctx_ans:
+                authorize_preparation_execution(prep, sensitive_acknowledged=True)
+            self.assertEqual(ctx_ans.exception.code, "sensitive_declaration_unapproved")
+
+            # Approve sensitive answer properly -> authorization succeeds
+            sens_ans.edited_answer = "Authorized to work full-time in India."
+            sens_ans.is_approved = True
+            sens_ans.save(update_fields=["edited_answer", "is_approved", "updated_at"])
+            prep = run_application_preparation(prep, use_ai_answers=False)
+            ex = authorize_preparation_execution(prep, sensitive_acknowledged=True)
+            self.assertTrue(ex.is_authorized)
+
+            # Mutating a sensitive declaration value after authorization invalidates exact hash & blocks start!
+            bg_m.refresh_from_db()
+            bg_m.display_value = "Updated background check note"
+            bg_m.save(update_fields=["display_value", "updated_at"])
+            ex.refresh_from_db()
+            self.assertFalse(ex.is_authorized)
+            with self.assertRaises(ExecutionPreconditionError) as ctx_inv:
+                start_application_execution(prep)
+            self.assertEqual(ctx_inv.exception.code, "authorization_invalidated")
+
+            # 2. Job with NO requested sensitive declarations reaches execution without filling optional placeholders
+            clean_prep = _prepare_ready_package(
+                self.user, self.job, resume=self.resume, storage_root=self.tmp_dir.name, approve_sensitive=False
+            )
+            ex_clean = authorize_preparation_execution(clean_prep, sensitive_acknowledged=False)
+            self.assertTrue(ex_clean.is_authorized)
+            self.assertFalse(ex_clean.sensitive_acknowledged)
+            start_application_execution(clean_prep)
+            self.assertEqual(clean_prep.execution.status, ApplicationExecution.STATUS_QUEUED)
+
+    def test_submission_verifier_strict_confirmation_redirects_conflicts_and_server_errors(self):
+        # 1. Generic HTTP 200 or confirmation URL alone without application proof -> UNCERTAIN
+        url_only = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "final_url": "https://company.com/careers/thank-you",
+                "http_status": 200,
+                "page_text_excerpt": "Thanks for visiting! Subscribe for alerts.",
+            },
+            connector="company_portal",
+        )
+        self.assertEqual(url_only["status"], ApplicationExecution.STATUS_UNCERTAIN)
+        self.assertTrue(url_only["retry_blocked"])
+
+        # 2. Generic unrelated DOM .confirmation-message on company portal without application context -> UNCERTAIN
+        generic_dom = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "final_url": "https://company.com/profile/confirmation",
+                "http_status": 200,
+                "confirmation_signals": ["dom:Preferences saved successfully!"],
+                "page_text_excerpt": "Preferences saved successfully!",
+            },
+            connector="company_portal",
+        )
+        self.assertEqual(generic_dom["status"], ApplicationExecution.STATUS_UNCERTAIN)
+
+        # 3. Redirect to login page (even with ?next=/confirmation) -> UNCERTAIN, NEVER confirmed!
+        login_redir = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "final_url": "https://portal.example.com/login?next=/apply/confirmation",
+                "http_status": 200,
+                "page_text_excerpt": "Please log in to continue. Thank you for applying.",
+            }
+        )
+        self.assertEqual(login_redir["status"], ApplicationExecution.STATUS_UNCERTAIN)
+        self.assertEqual(login_redir["failure_category"], "login_redirect_after_submit")
+
+        # 4. Redirect to generic dashboard -> UNCERTAIN
+        dash_redir = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "final_url": "https://portal.example.com/dashboard",
+                "http_status": 200,
+                "page_text_excerpt": "Welcome to your dashboard.",
+            }
+        )
+        self.assertEqual(dash_redir["status"], ApplicationExecution.STATUS_UNCERTAIN)
+        self.assertEqual(dash_redir["failure_category"], "dashboard_redirect_after_submit")
+
+        # 5. Navigation to another job listing with open form -> UNCERTAIN
+        other_job = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "initial_url": "https://boards.greenhouse.io/acme/jobs/101",
+                "final_url": "https://boards.greenhouse.io/acme/jobs/202",
+                "http_status": 200,
+                "had_form_after_submit": True,
+                "page_text_excerpt": "Apply for this job - Staff Designer",
+            }
+        )
+        self.assertEqual(other_job["status"], ApplicationExecution.STATUS_UNCERTAIN)
+
+        # 6. Pre-submit HTTP 500 or 404 -> definitive FAILED (retryable)
+        pre_500 = verify_submission_outcome(
+            {"submit_clicked": False, "http_status": 500, "page_text_excerpt": "Service error"}
+        )
+        self.assertEqual(pre_500["status"], ApplicationExecution.STATUS_FAILED)
+        self.assertFalse(pre_500["retry_blocked"])
+
+        # 7. Post-submit HTTP 500 -> MUST be UNCERTAIN (not failed, not confirmed!)
+        post_500 = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "final_url": "https://boards.greenhouse.io/acme/jobs/1/confirmation",
+                "http_status": 500,
+                "page_text_excerpt": "Internal Server Error while rendering confirmation.",
+            },
+            connector="greenhouse",
+        )
+        self.assertEqual(post_500["status"], ApplicationExecution.STATUS_UNCERTAIN)
+        self.assertTrue(post_500["retry_blocked"])
+        self.assertEqual(post_500["failure_category"], "post_submit_server_error")
+
+        # 8. Post-submit HTTP 408 timeout -> UNCERTAIN
+        post_408 = verify_submission_outcome({"submit_clicked": True, "http_status": 408})
+        self.assertEqual(post_408["status"], ApplicationExecution.STATUS_UNCERTAIN)
+        self.assertTrue(post_408["retry_blocked"])
+
+        # 9. Conflicting success & explicit validation failure -> FAILED (explicit error wins!)
+        conflict_err = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "http_status": 200,
+                "confirmation_signals": ["dom:Thank you for applying"],
+                "page_text_excerpt": "Thank you for applying! Please fix the errors below: this field is required.",
+            },
+            connector="greenhouse",
+        )
+        self.assertEqual(conflict_err["status"], ApplicationExecution.STATUS_FAILED)
+        self.assertFalse(conflict_err["retry_blocked"])
+
+        # 10. Non-reference words like "Job Reference ID: REQUIRED" never count as confirmation IDs!
+        self.assertEqual(extract_confirmation_reference("Job Reference ID: REQ-2026 Application ID: REQUIRED"), "")
+        self.assertEqual(extract_confirmation_reference("Confirmation ID: LEV-88120"), "LEV-88120")
+
+        # 11. Valid Lever & company portal application confirmations -> CONFIRMED
+        lever_ok = verify_submission_outcome(
+            {
+                "submit_clicked": True,
+                "final_url": "https://jobs.lever.co/acme/123/thanks",
+                "http_status": 200,
+                "confirmation_signals": ["dom:Thank you for applying!"],
+                "page_text_excerpt": "Thank you for applying! Reference ID: LEV-88120",
+            },
+            connector="lever",
+        )
+        self.assertEqual(lever_ok["status"], ApplicationExecution.STATUS_CONFIRMED)
+        self.assertEqual(lever_ok["confirmation_reference"], "LEV-88120")
+
+    def test_worker_crash_stages_stale_recovery_race_guards_and_retry_lifecycle(self):
+        with override_settings(PRIVATE_STORAGE_ROOT=self.tmp_dir.name):
+            prep = _prepare_ready_package(self.user, self.job, resume=self.resume, storage_root=self.tmp_dir.name)
+
+            # 1. Stage-file subprocess crash discrimination: pre_submit crash vs post_submit crash / timeout
+            stage_path = f"{self.tmp_dir.name}/stage.json"
+            with open(stage_path, "w", encoding="utf-8") as fh:
+                fh.write('{"stage": "filling_form", "submit_clicked": false}')
+
+            class _FakeProc:
+                returncode = -9
+                stdout = ""
+
+            with patch("apps.jobs.execution_connectors.Path.is_file", return_value=True), \
+                 patch("apps.jobs.execution_connectors.subprocess.run", return_value=_FakeProc()):
+                pre_res = run_browser_worker_subprocess({"mode": "submit", "stage_file": stage_path})
+            self.assertFalse(pre_res["submit_clicked"])
+            self.assertEqual(pre_res["error_category"], "browser_crash")
+
+            # After submit_initiated recorded in stage file, subprocess timeout/crash MUST mark submit_clicked=True!
+            with open(stage_path, "w", encoding="utf-8") as fh:
+                fh.write('{"stage": "submit_initiated", "submit_clicked": true, "final_url": "https://boards.greenhouse.io/acme/jobs/1"}')
+            with patch("apps.jobs.execution_connectors.Path.is_file", return_value=True), \
+                 patch("apps.jobs.execution_connectors.subprocess.run", side_effect=__import__("subprocess").TimeoutExpired("cmd", 65)):
+                post_res = run_browser_worker_subprocess({"mode": "submit", "stage_file": stage_path})
+            self.assertTrue(post_res["submit_clicked"])
+            self.assertEqual(post_res["execution_stage"], "post_submit")
+            self.assertEqual(post_res["error_category"], "timeout")
+
+            # 2. Pre-submit failure preserves evidence across re-authorization and supports full retry to CONFIRMED
+            ex = authorize_preparation_execution(prep)
+            start_application_execution(prep)
+            with patch.object(GreenhouseSubmissionConnector, "check_job_availability", return_value=(True, "")):
+                failed_ex = run_application_execution(
+                    str(ex.id),
+                    runner=lambda p: {"submit_clicked": False, "error_category": "form_validation_error", "error_message": "Email format invalid."},
+                )
+            self.assertEqual(failed_ex.status, ApplicationExecution.STATUS_FAILED)
+            self.assertFalse(failed_ex.retry_blocked)
+            self.assertEqual(failed_ex.execution_attempt_count, 1)
+
+            # Re-authorizing retains prior_attempt summary inside temporary evidence while clearing error gate
+            reauth_ex = authorize_preparation_execution(prep)
+            self.assertEqual(reauth_ex.submission_evidence.get("prior_attempt", {}).get("failure_category"), "form_validation_error")
+
+            # 3. Worker claim consumes single-use authorization; stale EXECUTING NEVER blind-reruns & recovers safely!
+            start_application_execution(prep)
+            ApplicationExecution.objects.filter(pk=ex.id).update(
+                status=ApplicationExecution.STATUS_EXECUTING,
+                execution_stage="browser_running",
+                started_at=timezone.now() - timedelta(seconds=300),
+                is_authorized=False,
+            )
+            # Calling run_application_execution on stale EXECUTING recovers to UNCERTAIN without invoking runner!
+            called = {"count": 0}
+            recovered = run_application_execution(
+                str(ex.id),
+                runner=lambda p: (called.__setitem__("count", called["count"] + 1) or {"submit_clicked": True}),
+            )
+            self.assertEqual(called["count"], 0)
+            self.assertEqual(recovered.status, ApplicationExecution.STATUS_UNCERTAIN)
+            self.assertTrue(recovered.retry_blocked)
+            self.assertIsNone(recovered.expires_at)
+
+            # Concurrent second recovery MUST NOT alter state
+            self.assertEqual(recover_stale_application_executions(execution_id=str(ex.id)), 0)
+
+            # Pre-browser crash recovers cleanly to retryable FAILED
+            resolve_uncertain_execution(recovered, action="allow_retry", notes="Verified clean.")
+            authorize_preparation_execution(prep)
+            start_application_execution(prep)
+            ApplicationExecution.objects.filter(pk=ex.id).update(
+                status=ApplicationExecution.STATUS_EXECUTING,
+                execution_stage="pre_browser",
+                started_at=timezone.now() - timedelta(seconds=300),
+            )
+            self.assertEqual(recover_stale_application_executions(execution_id=str(ex.id)), 1)
+            ex.refresh_from_db()
+            self.assertEqual(ex.status, ApplicationExecution.STATUS_FAILED)
+            self.assertEqual(ex.failure_category, "worker_aborted_pre_submit")
+            self.assertFalse(ex.retry_blocked)
+
+            # 4. Recovery abort NEVER overwrites an already-CONFIRMED terminal record!
+            authorize_preparation_execution(prep)
+            start_application_execution(prep)
+            with patch.object(GreenhouseSubmissionConnector, "check_job_availability", return_value=(True, "")):
+                conf = run_application_execution(
+                    str(ex.id),
+                    runner=lambda p: {
+                        "submit_clicked": True,
+                        "final_url": "https://boards.greenhouse.io/acme/jobs/1/confirmation",
+                        "http_status": 200,
+                        "page_text_excerpt": "Thank you for applying! Confirmation ID: GH-SAFE-1",
+                    },
+                )
+            self.assertEqual(conf.status, ApplicationExecution.STATUS_CONFIRMED)
+            self.assertEqual(recover_execution_abort(str(ex.id), "Late abort"), ApplicationExecution.STATUS_CONFIRMED)
+            conf.refresh_from_db()
+            self.assertEqual(conf.status, ApplicationExecution.STATUS_CONFIRMED)
+
+    def test_cleanup_retention_protection_delete_guards_and_already_applied_resolution(self):
+        with override_settings(PRIVATE_STORAGE_ROOT=self.tmp_dir.name):
+            prep = _prepare_ready_package(self.user, self.job, resume=self.resume, storage_root=self.tmp_dir.name)
+            self.client.force_authenticate(user=self.user)
+            detail_url = reverse("application-execution-detail", args=[prep.id])
+            resolve_url = reverse("application-execution-resolve-uncertain", args=[prep.id])
+            auth_url = reverse("application-execution-authorize", args=[prep.id])
+
+            # 1. Create UNCERTAIN outcome (even if expires_at somehow backdated, cleanup MUST keep it!)
+            ex = authorize_preparation_execution(prep)
+            start_application_execution(prep)
+            with patch.object(GreenhouseSubmissionConnector, "check_job_availability", return_value=(True, "")):
+                ex = run_application_execution(
+                    str(ex.id),
+                    runner=lambda p: {"submit_clicked": True, "http_status": 500, "page_text_excerpt": "500 Error"},
+                )
+            self.assertEqual(ex.status, ApplicationExecution.STATUS_UNCERTAIN)
+            self.assertIsNone(ex.expires_at)
+
+            # Force a past expires_at artificially: cleanup MUST refuse to delete uncertain/retry_blocked!
+            ApplicationExecution.objects.filter(pk=ex.id).update(expires_at=timezone.now() - timedelta(minutes=5))
+            self.assertEqual(cleanup_expired_application_executions(user=self.user), 0)
+            self.assertTrue(ApplicationExecution.objects.filter(pk=ex.id).exists())
+
+            # Active QUEUED/EXECUTING MUST also survive cleanup even with past expires_at!
+            resolve_uncertain_execution(ex, action="allow_retry", notes="Clean.")
+            authorize_preparation_execution(prep)
+            start_application_execution(prep)
+            ApplicationExecution.objects.filter(pk=ex.id).update(
+                status=ApplicationExecution.STATUS_EXECUTING,
+                execution_stage="browser_running",
+                started_at=timezone.now(),
+                expires_at=timezone.now() - timedelta(minutes=5),
+            )
+            self.assertEqual(cleanup_expired_application_executions(user=self.user), 0)
+            self.assertTrue(ApplicationExecution.objects.filter(pk=ex.id).exists())
+
+            # Resolve back to UNCERTAIN, then verify read-only check_destination confirms "already applied"
+            recover_execution_abort(str(ex.id), "Interrupted after submit")
+            with patch.object(
+                GreenhouseSubmissionConnector,
+                "inspect_uncertain",
+                return_value={
+                    "submit_clicked": False,
+                    "final_url": self.job.application_url,
+                    "http_status": 200,
+                    "page_text_excerpt": "You have already applied for this position.",
+                },
+            ):
+                r_chk = self.client.post(resolve_url, {"action": "check_destination"}, format="json")
+            self.assertEqual(r_chk.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_chk.json()["status"], ApplicationExecution.STATUS_CONFIRMED)
+            self.assertFalse(r_chk.json()["retry_blocked"])
+
+            # 2. User-requested DELETE /execution/ CANNOT bypass CONFIRMED duplicate guard!
+            self.assertEqual(self.client.delete(detail_url).status_code, status.HTTP_409_CONFLICT)
+            self.assertEqual(self.client.post(auth_url, {}, format="json").status_code, status.HTTP_409_CONFLICT)
+
+            # 3. Once CONFIRMED expires via TTL cleanup, preparation becomes STALE (cannot blindly resubmit!)
+            ApplicationExecution.objects.filter(pk=ex.id).update(expires_at=timezone.now() - timedelta(seconds=5))
+            self.assertEqual(cleanup_expired_application_executions(user=self.user), 1)
+            self.assertFalse(ApplicationExecution.objects.filter(pk=ex.id).exists())
+            prep.refresh_from_db()
+            self.assertEqual(prep.status, ApplicationPreparation.STATUS_STALE)
+            with self.assertRaises(ExecutionPreconditionError) as ctx_stale:
+                authorize_preparation_execution(prep)
+            self.assertEqual(ctx_stale.exception.code, "stale_preparation")
+
+    def test_concurrent_writeback_guard_worker_exceptions_and_confirmation_negatives(self):
+        with override_settings(PRIVATE_STORAGE_ROOT=self.tmp_dir.name):
+            prep = _prepare_ready_package(self.user, self.job, resume=self.resume, storage_root=self.tmp_dir.name)
+            ex = authorize_preparation_execution(prep)
+            start_application_execution(prep)
+
+            # Simulate recovery occurring concurrently while worker runner is still executing outside row lock!
+            def _race_runner(_payload):
+                ApplicationExecution.objects.filter(pk=ex.id).update(
+                    status=ApplicationExecution.STATUS_CONFIRMED,
+                    confirmation_reference="RACE-KEEP-1",
+                    is_authorized=False,
+                )
+                return {"submit_clicked": False, "error_category": "browser_crash", "error_message": "Late crash"}
+
+            with patch.object(GreenhouseSubmissionConnector, "check_job_availability", return_value=(True, "")):
+                race_out = run_application_execution(str(ex.id), runner=_race_runner)
+            # Late failure MUST NOT overwrite newer terminal CONFIRMED result!
+            self.assertEqual(race_out.status, ApplicationExecution.STATUS_CONFIRMED)
+            ex.refresh_from_db()
+            self.assertEqual(ex.status, ApplicationExecution.STATUS_CONFIRMED)
+            self.assertEqual(ex.confirmation_reference, "RACE-KEEP-1")
+
+            # Test execute_application_task unhandled exception returns 'uncertain' when EXECUTING browser_running
+            ex2_prep = _prepare_ready_package(
+                self.user,
+                _create_job(self.user, title="Worker Abort Role", location="Hyderabad"),
+                resume=self.resume,
+                storage_root=self.tmp_dir.name,
+            )
+            ex2 = authorize_preparation_execution(ex2_prep)
+            start_application_execution(ex2_prep)
+            ApplicationExecution.objects.filter(pk=ex2.id).update(
+                status=ApplicationExecution.STATUS_EXECUTING,
+                execution_stage="browser_running",
+                started_at=timezone.now(),
+            )
+            with patch("apps.jobs.execution.run_application_execution", side_effect=RuntimeError("Worker killed")):
+                abort_status = execute_application_task(str(ex2.id))
+            self.assertEqual(abort_status, ApplicationExecution.STATUS_UNCERTAIN)
+            ex2.refresh_from_db()
+            self.assertTrue(ex2.retry_blocked)
+            self.assertIsNone(ex2.expires_at)
+
+            # Unrelated success / closed / post-submit security gate verifier assertions
+            unrelated = verify_submission_outcome(
+                {
+                    "submit_clicked": True,
+                    "final_url": "https://careers.example.com/settings/updated",
+                    "http_status": 200,
+                    "page_text_excerpt": "Preferences saved! Profile updated.",
+                },
+                connector="company_portal",
+            )
+            self.assertEqual(unrelated["status"], ApplicationExecution.STATUS_UNCERTAIN)
+
+            post_gate = verify_submission_outcome(
+                {"submit_clicked": True, "security_gate": "captcha_required", "http_status": 200}
+            )
+            self.assertEqual(post_gate["status"], ApplicationExecution.STATUS_UNCERTAIN)
+            self.assertTrue(post_gate["retry_blocked"])
+            self.assertEqual(post_gate["intervention_reason"], "captcha_required")

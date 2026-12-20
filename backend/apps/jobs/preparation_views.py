@@ -665,6 +665,16 @@ class ApplicationExecutionDetailView(APIView):
                         {"detail": "Resolve the uncertain submission outcome explicitly before clearing."},
                         status=status.HTTP_409_CONFLICT,
                     )
+                if ex.status == ApplicationExecution.STATUS_CONFIRMED:
+                    return Response(
+                        {
+                            "detail": (
+                                "Confirmed submission records remain protected during this session to prevent duplicate "
+                                "submissions. Create a fresh preparation workflow if applying to a new role."
+                            )
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
                 ex.delete()
         return Response(build_execution_preview_payload(prep, None))
 

@@ -1,9 +1,32 @@
 """Playwright page handlers for form inspection, safe filling, security-gate detection, and submission verification."""
 
+import json
+import os
 import re
 from typing import Any
 
 MAX_FORM_STEPS = 5
+
+
+def record_stage(payload: dict[str, Any], stage: str, *, submit_clicked: bool = False, final_url: str = "") -> None:
+    """Persist lightweight execution stage marker inside the worker's temp directory for crash recovery."""
+    stage_file = str(payload.get("stage_file") or "").strip()
+    if not stage_file:
+        return
+    try:
+        with open(stage_file, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "stage": stage,
+                    "submit_clicked": bool(submit_clicked),
+                    "final_url": str(final_url or "")[:500],
+                },
+                fh,
+            )
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        pass
 
 CAPTCHA_SELECTORS = (
     "iframe[src*='recaptcha']",
@@ -342,9 +365,14 @@ def _fill_control(page, ctrl: dict[str, Any], value: str, resume_path: str) -> s
         return "no_matching_select_option"
 
     if ctype == "checkbox":
-        should_check = value.strip().lower() in {"yes", "true", "1", "agree", "consent", "consented", "attested", "checked"}
-        if should_check:
+        val_low = value.strip().lower()
+        affirm = {"yes", "true", "1", "agree", "consent", "consented", "attested", "checked", "authorized"}
+        decline = {"no", "false", "0", "decline", "declined", "disagree"}
+        if val_low in affirm or val_low.startswith(("yes", "agree", "consent", "attest", "authorized")):
             locator.check()
+            return ""
+        if ctrl.get("required") and (val_low in decline or val_low.startswith(("no ", "do not"))):
+            return "required_checkbox_declined"
         return ""
 
     if ctype == "radio":
@@ -389,20 +417,32 @@ def _find_action_button(page, *, step_buttons: tuple[str, ...], allow_submit_fal
     return None
 
 
-def execute_connector_flow(page, payload: dict[str, Any], *, response_status: int | None = None) -> dict[str, Any]:
+def execute_connector_flow(
+    page,
+    payload: dict[str, Any],
+    *,
+    response_status: int | None = None,
+    stage_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Run inspection or end-to-end form execution on an already navigated Playwright Page."""
     mode = payload.get("mode", "submit")
+    connector_key = str(payload.get("connector") or "")
     fields = payload.get("fields") or {}
     answers = payload.get("answers") or []
     custom_label_map = payload.get("custom_label_map") or {}
     resume_path = str(payload.get("resume_file_path") or "")
+    initial_url = page.url
 
     gate = detect_security_gates(page)
     if gate:
+        record_stage(payload, "pre_submit_stopped", submit_clicked=False, final_url=page.url)
         _, _, excerpt = _collect_confirmation_and_errors(page)
         return {
+            "connector": connector_key,
+            "execution_stage": "pre_submit",
             "submit_clicked": False,
             "security_gate": gate,
+            "initial_url": initial_url,
             "final_url": page.url,
             "http_status": response_status,
             "page_title": page.title(),
@@ -413,7 +453,10 @@ def execute_connector_flow(page, payload: dict[str, Any], *, response_status: in
     if mode == "inspect_uncertain":
         conf_signals, err_signals, excerpt = _collect_confirmation_and_errors(page)
         return {
+            "connector": connector_key,
+            "execution_stage": "inspect_uncertain",
             "submit_clicked": False,
+            "initial_url": initial_url,
             "final_url": page.url,
             "http_status": response_status,
             "page_title": page.title(),
@@ -423,12 +466,17 @@ def execute_connector_flow(page, payload: dict[str, Any], *, response_status: in
         }
 
     for _step in range(MAX_FORM_STEPS):
+        record_stage(payload, "filling_form", submit_clicked=False, final_url=page.url)
         gate = detect_security_gates(page)
         if gate:
+            record_stage(payload, "pre_submit_stopped", submit_clicked=False, final_url=page.url)
             _, _, excerpt = _collect_confirmation_and_errors(page)
             return {
+                "connector": connector_key,
+                "execution_stage": "pre_submit",
                 "submit_clicked": False,
                 "security_gate": gate,
+                "initial_url": initial_url,
                 "final_url": page.url,
                 "http_status": response_status,
                 "page_title": page.title(),
@@ -437,11 +485,15 @@ def execute_connector_flow(page, payload: dict[str, Any], *, response_status: in
 
         controls = _extract_controls_metadata(page)
         if not controls and _step == 0:
+            record_stage(payload, "pre_submit_stopped", submit_clicked=False, final_url=page.url)
             _, _, excerpt = _collect_confirmation_and_errors(page)
             return {
+                "connector": connector_key,
+                "execution_stage": "pre_submit",
                 "submit_clicked": False,
                 "error_category": "form_not_found",
                 "error_message": "No interactive application form controls were found at the destination URL.",
+                "initial_url": initial_url,
                 "final_url": page.url,
                 "http_status": response_status,
                 "page_title": page.title(),
@@ -484,12 +536,16 @@ def execute_connector_flow(page, payload: dict[str, Any], *, response_status: in
                     unsupported_controls.append(f"{label} ({fill_err})")
 
         if missing_fields or unsupported_controls:
+            record_stage(payload, "pre_submit_stopped", submit_clicked=False, final_url=page.url)
             _, _, excerpt = _collect_confirmation_and_errors(page)
             return {
+                "connector": connector_key,
+                "execution_stage": "pre_submit",
                 "submit_clicked": False,
                 "error_category": "missing_mandatory_field" if missing_fields else "unsupported_field",
                 "missing_fields": missing_fields,
                 "unsupported_controls": unsupported_controls,
+                "initial_url": initial_url,
                 "final_url": page.url,
                 "http_status": response_status,
                 "page_title": page.title(),
@@ -499,8 +555,11 @@ def execute_connector_flow(page, payload: dict[str, Any], *, response_status: in
         if mode == "inspect_form":
             _, _, excerpt = _collect_confirmation_and_errors(page)
             return {
+                "connector": connector_key,
+                "execution_stage": "pre_submit",
                 "submit_clicked": False,
                 "inspected_controls": len(controls),
+                "initial_url": initial_url,
                 "final_url": page.url,
                 "http_status": response_status,
                 "page_title": page.title(),
@@ -524,16 +583,47 @@ def execute_connector_flow(page, payload: dict[str, Any], *, response_status: in
             continue
 
         if submit_btn is None:
+            record_stage(payload, "pre_submit_stopped", submit_clicked=False, final_url=page.url)
             _, _, excerpt = _collect_confirmation_and_errors(page)
             return {
+                "connector": connector_key,
+                "execution_stage": "pre_submit",
                 "submit_clicked": False,
                 "error_category": "form_not_found",
                 "error_message": "Application Submit button was not found on the form.",
+                "initial_url": initial_url,
                 "final_url": page.url,
                 "http_status": response_status,
                 "page_title": page.title(),
                 "page_text_excerpt": excerpt,
             }
+
+        if stage_state is not None:
+            stage_state["clicked"] = True
+        record_stage(payload, "submit_initiated", submit_clicked=True, final_url=page.url)
+
+        sub_responses: list[dict[str, Any]] = []
+
+        def _on_submit_response(resp):
+            try:
+                req = resp.request
+                if req.is_navigation_request() or req.method in {"POST", "PUT", "PATCH"}:
+                    sub_responses.append(
+                        {
+                            "status": resp.status,
+                            "is_nav": bool(req.is_navigation_request()),
+                            "url": resp.url,
+                        }
+                    )
+            except Exception:
+                pass
+
+        attached = False
+        try:
+            page.on("response", _on_submit_response)
+            attached = True
+        except Exception:
+            pass
 
         submit_clicked = True
         try:
@@ -547,31 +637,63 @@ def execute_connector_flow(page, payload: dict[str, Any], *, response_status: in
                     pass
         except Exception as exc:
             return {
+                "connector": connector_key,
+                "execution_stage": "post_submit",
                 "submit_clicked": submit_clicked,
                 "error_category": "post_submit_crash",
                 "error_message": f"Browser error after clicking Submit: {str(exc)[:180]}",
+                "initial_url": initial_url,
                 "final_url": page.url,
-                "http_status": response_status,
+                "http_status": sub_responses[-1]["status"] if sub_responses else response_status,
             }
+        finally:
+            if attached:
+                try:
+                    page.remove_listener("response", _on_submit_response)
+                except Exception:
+                    pass
 
+        post_http_status = response_status
+        if sub_responses:
+            error_resps = [r for r in sub_responses if int(r["status"]) >= 400]
+            if error_resps:
+                post_http_status = error_resps[-1]["status"]
+            else:
+                nav_resps = [r for r in sub_responses if r.get("is_nav")]
+                post_http_status = nav_resps[-1]["status"] if nav_resps else sub_responses[-1]["status"]
+
+        record_stage(payload, "post_submit_completed", submit_clicked=True, final_url=page.url)
         gate_after = detect_security_gates(page)
         conf_signals, err_signals, excerpt = _collect_confirmation_and_errors(page)
+        remaining_submit_btn = _find_action_button(
+            page,
+            step_buttons=(r"submit\s+application", r"submit", r"apply\s+now", r"^apply$"),
+            allow_submit_fallback=True,
+        )
         return {
+            "connector": connector_key,
+            "execution_stage": "post_submit",
             "submit_clicked": True,
             "security_gate": gate_after,
+            "initial_url": initial_url,
             "final_url": page.url,
-            "http_status": response_status,
+            "http_status": post_http_status,
+            "initial_http_status": response_status,
             "page_title": page.title(),
             "page_text_excerpt": excerpt,
             "confirmation_signals": conf_signals,
             "error_signals": err_signals,
+            "had_form_after_submit": remaining_submit_btn is not None and not conf_signals,
         }
 
     _, _, excerpt = _collect_confirmation_and_errors(page)
     return {
+        "connector": connector_key,
+        "execution_stage": "pre_submit",
         "submit_clicked": False,
         "error_category": "unsupported_field",
         "error_message": "Multi-step form exceeded maximum supported steps.",
+        "initial_url": initial_url,
         "final_url": page.url,
         "http_status": response_status,
         "page_title": page.title(),

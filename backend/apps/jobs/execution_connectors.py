@@ -36,6 +36,23 @@ class SubmissionCapabilities:
     limitations: str = ""
 
 
+def _read_stage_outcome(payload: dict[str, Any], *, default_when_untracked: bool = False) -> tuple[bool, str]:
+    stage_path = str(payload.get("stage_file") or "").strip()
+    if not stage_path:
+        return default_when_untracked, ""
+    try:
+        data = json.loads(Path(stage_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict) or not data:
+        return False, ""
+    clicked = bool(data.get("submit_clicked")) or data.get("stage") in {
+        "submit_initiated",
+        "post_submit_completed",
+    }
+    return clicked, str(data.get("final_url") or "")[:500]
+
+
 def run_browser_worker_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute the isolated Playwright worker process cleanly via stdin/stdout JSON."""
     worker_python = getattr(settings, "BROWSER_WORKER_PYTHON", "")
@@ -43,6 +60,7 @@ def run_browser_worker_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
     if not worker_python or not Path(worker_python).is_file() or not runner_path.is_file():
         return {
             "submit_clicked": False,
+            "execution_stage": "pre_submit",
             "error_category": "browser_unavailable",
             "error_message": "Playwright browser worker runtime is not available on this host.",
         }
@@ -57,14 +75,18 @@ def run_browser_worker_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
             check=False,
         )
     except subprocess.TimeoutExpired:
+        clicked, final_url = _read_stage_outcome(payload, default_when_untracked=(payload.get("mode") == "submit"))
         return {
-            "submit_clicked": payload.get("mode") == "submit",
+            "submit_clicked": clicked,
+            "execution_stage": "post_submit" if clicked else "pre_submit",
+            "final_url": final_url,
             "error_category": "timeout",
             "error_message": "Browser worker subprocess exceeded maximum execution timeout.",
         }
     except OSError:
         return {
             "submit_clicked": False,
+            "execution_stage": "pre_submit",
             "error_category": "browser_unavailable",
             "error_message": "Failed to launch isolated browser worker process.",
         }
@@ -78,9 +100,12 @@ def run_browser_worker_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
+    clicked, final_url = _read_stage_outcome(payload, default_when_untracked=False)
     return {
-        "submit_clicked": False,
-        "error_category": "browser_crash",
+        "submit_clicked": clicked,
+        "execution_stage": "post_submit" if clicked else "pre_submit",
+        "final_url": final_url,
+        "error_category": "post_submit_crash" if clicked else "browser_crash",
         "error_message": f"Browser worker exited abnormally (code {proc.returncode}).",
     }
 
@@ -165,6 +190,7 @@ class BaseApplicationConnector:
         *,
         bundle: dict[str, Any],
         resume_file_path: str = "",
+        stage_file: str = "",
         connection: PortalConnection | None = None,
         mode: str = "submit",
         runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -174,15 +200,16 @@ class BaseApplicationConnector:
             resolved = self.detect_destination(job, follow_redirects=(mode == "submit" and runner is None))
             target_url = resolved.get("application_url") or target_url
         except UnsafeURLError as exc:
-            return {"submit_clicked": False, "error_category": "destination_mismatch", "error_message": str(exc)}
+            return {"submit_clicked": False, "execution_stage": "pre_submit", "error_category": "destination_mismatch", "error_message": str(exc)}
         except ValueError as exc:
-            return {"submit_clicked": False, "error_category": "destination_mismatch", "error_message": str(exc)}
+            return {"submit_clicked": False, "execution_stage": "pre_submit", "error_category": "destination_mismatch", "error_message": str(exc)}
 
         if mode == "submit":
             is_open, closed_msg = self.check_job_availability(job)
             if not is_open:
                 return {
                     "submit_clicked": False,
+                    "execution_stage": "pre_submit",
                     "error_category": "job_closed",
                     "error_message": closed_msg,
                     "final_url": target_url,
@@ -192,6 +219,7 @@ class BaseApplicationConnector:
         if sess_err:
             return {
                 "submit_clicked": False,
+                "execution_stage": "pre_submit",
                 "error_category": sess_err,
                 "error_message": "Connected portal session has expired. Reconnect before submitting.",
                 "final_url": target_url,
@@ -208,6 +236,8 @@ class BaseApplicationConnector:
             "cookies": cookies,
             "allowed_cookie_domains": allowed_domains,
         }
+        if stage_file:
+            worker_payload["stage_file"] = stage_file
         exec_fn = runner or run_browser_worker_subprocess
         return exec_fn(worker_payload)
 
@@ -339,12 +369,14 @@ class UnsupportedSubmissionConnector(BaseApplicationConnector):
         *,
         bundle: dict[str, Any],
         resume_file_path: str = "",
+        stage_file: str = "",
         connection: PortalConnection | None = None,
         mode: str = "submit",
         runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return {
             "submit_clicked": False,
+            "execution_stage": "pre_submit",
             "error_category": "unsupported_destination",
             "error_message": self._reason,
             "final_url": (job.application_url or job.canonical_url or "").strip(),

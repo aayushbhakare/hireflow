@@ -4,6 +4,7 @@ import urllib.parse
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.db.models.signals import post_delete, post_save
 from django.utils import timezone
 
@@ -21,6 +22,7 @@ from apps.portals.models import PortalConnection, PortalResumeState
 from apps.resumes.models import Resume
 from apps.resumes.storage import ResumeStorageError, get_resume_storage
 
+from .application_answers import compute_answer_text_hash
 from .connectors.company_portal import _detect_board_provider
 from .evaluation_evidence import _sha256_json
 from .models import (
@@ -266,6 +268,41 @@ def preparation_requires_sensitive_ack(preparation: ApplicationPreparation) -> b
     return ApplicationAnswer.objects.filter(preparation=preparation, is_sensitive=True).exists()
 
 
+def _assert_individual_sensitive_approvals(preparation: ApplicationPreparation) -> None:
+    """Enforce Phase 9 per-declaration approvals so general acknowledgment can never replace them."""
+    for mapping in ApplicationFieldMapping.objects.filter(
+        preparation=preparation,
+        is_sensitive=True,
+    ).order_by("display_order", "field_key"):
+        val = (mapping.display_value or "").strip()
+        if not mapping.is_required and not val:
+            continue
+        if not val:
+            raise ExecutionPreconditionError(
+                f"Provide sensitive declaration '{mapping.field_label}' before execution.",
+                code="sensitive_declaration_unapproved",
+            )
+        if not mapping.is_approved:
+            raise ExecutionPreconditionError(
+                f"Approve sensitive declaration '{mapping.field_label}' explicitly before execution.",
+                code="sensitive_declaration_unapproved",
+            )
+
+    for ans in ApplicationAnswer.objects.filter(
+        preparation=preparation,
+        is_sensitive=True,
+    ).order_by("display_order", "created_at"):
+        text_val = ans.effective_answer
+        hash_mismatch = bool(
+            ans.approved_text_hash and ans.approved_text_hash != compute_answer_text_hash(text_val)
+        )
+        if not text_val or not ans.is_approved or hash_mismatch:
+            raise ExecutionPreconditionError(
+                f"Approve sensitive answer '{ans.question_text[:60]}' explicitly before execution.",
+                code="sensitive_declaration_unapproved",
+            )
+
+
 def read_approved_resume_bytes(preparation: ApplicationPreparation) -> tuple[bytes, str, str]:
     """Read approved resume artifact bytes cleanly for submission without touching Resume Library originals."""
     if preparation.use_tailored_resume and preparation.tailored_resume is not None:
@@ -355,6 +392,8 @@ def revalidate_execution_readiness_and_auth(
             code="ineligible_job",
         )
 
+    _assert_individual_sensitive_approvals(preparation)
+
     if preparation.status != ApplicationPreparation.STATUS_READY:
         reasons = (
             (preparation.blockers or [])
@@ -418,12 +457,100 @@ def revalidate_execution_readiness_and_auth(
     }
 
 
-def cleanup_expired_application_executions(*, user=None) -> int:
-    """Remove expired temporary execution results without altering jobs or candidate records."""
-    qs = ApplicationExecution.objects.filter(expires_at__isnull=False, expires_at__lte=timezone.now())
+@transaction.atomic
+def recover_stale_application_executions(
+    *,
+    execution_id: str | None = None,
+    user=None,
+    stale_seconds: int = EXECUTION_LOCK_STALE_SECONDS,
+) -> int:
+    """Recover stale EXECUTING rows safely without ever overwriting newer terminal results."""
+    now = timezone.now()
+    stale_cutoff = now - timezone.timedelta(seconds=stale_seconds)
+    qs = (
+        ApplicationExecution.objects.select_for_update(of=("self",), skip_locked=True)
+        .filter(status=ApplicationExecution.STATUS_EXECUTING)
+        .filter(Q(started_at__lte=stale_cutoff) | Q(started_at__isnull=True, updated_at__lte=stale_cutoff))
+    )
+    if execution_id is not None:
+        qs = qs.filter(pk=execution_id)
     if user is not None:
         qs = qs.filter(user=user)
-    deleted, _ = qs.delete()
+
+    recovered = 0
+    for ex in qs:
+        if ex.status != ApplicationExecution.STATUS_EXECUTING:
+            continue
+        ev = dict(ex.submission_evidence or {})
+        ev["recovered_at"] = now.isoformat()
+        ev["recovered_from_stage"] = ex.execution_stage or "unknown"
+        pre_browser = ex.execution_stage == "pre_browser"
+
+        ex.is_authorized = False
+        ex.authorized_payload_hash = ""
+        ex.authorized_at = None
+        ex.sensitive_acknowledged = False
+        ex.submission_evidence = ev
+        if pre_browser:
+            ex.status = ApplicationExecution.STATUS_FAILED
+            ex.retry_blocked = False
+            ex.failure_category = "worker_aborted_pre_submit"
+            ex.failure_message = "Execution worker stopped before browser navigation started; safe to retry."
+            ex.expires_at = default_execution_expiry()
+        else:
+            ex.status = ApplicationExecution.STATUS_UNCERTAIN
+            ex.retry_blocked = True
+            ex.intervention_reason = "uncertain_outcome"
+            ex.intervention_details = {
+                "message": (
+                    "Execution worker timed out or crashed after opening the destination. "
+                    "Verify on the portal or inbox before retrying."
+                ),
+            }
+            ex.failure_category = "worker_timeout_or_abort"
+            ex.failure_message = "Worker process interrupted or timed out before returning verification result."
+            ex.expires_at = None
+        ex.save()
+        recovered += 1
+    return recovered
+
+
+@transaction.atomic
+def cleanup_expired_application_executions(*, user=None) -> int:
+    """Remove expired terminal execution results while protecting active/uncertain rows and duplicate guards."""
+    recover_stale_application_executions(user=user)
+    now = timezone.now()
+    qs = (
+        ApplicationExecution.objects.select_for_update(of=("self",), skip_locked=True)
+        .filter(
+            expires_at__isnull=False,
+            expires_at__lte=now,
+            status__in=[
+                ApplicationExecution.STATUS_FAILED,
+                ApplicationExecution.STATUS_SKIPPED,
+                ApplicationExecution.STATUS_CONFIRMED,
+            ],
+            retry_blocked=False,
+        )
+    )
+    if user is not None:
+        qs = qs.filter(user=user)
+    expired_rows = list(qs.values("id", "status", "preparation_id"))
+    if not expired_rows:
+        return 0
+    confirmed_prep_ids = [
+        r["preparation_id"]
+        for r in expired_rows
+        if r["status"] == ApplicationExecution.STATUS_CONFIRMED and r["preparation_id"]
+    ]
+    if confirmed_prep_ids:
+        ApplicationPreparation.objects.filter(pk__in=confirmed_prep_ids).exclude(
+            status=ApplicationPreparation.STATUS_PROCESSING
+        ).update(
+            status=ApplicationPreparation.STATUS_STALE,
+            updated_at=now,
+        )
+    deleted, _ = ApplicationExecution.objects.filter(pk__in=[r["id"] for r in expired_rows]).delete()
     return deleted
 
 
@@ -482,6 +609,22 @@ def authorize_preparation_execution(
             http_status=400,
         )
 
+    prior_evidence: dict[str, Any] = {}
+    if existing is not None and existing.status in {
+        ApplicationExecution.STATUS_FAILED,
+        ApplicationExecution.STATUS_PENDING_APPROVAL,
+        ApplicationExecution.STATUS_SKIPPED,
+    }:
+        prior_evidence = dict(existing.submission_evidence or {})
+        if existing.failure_category or existing.failure_message:
+            prior_evidence["prior_attempt"] = {
+                "status": existing.status,
+                "attempt_number": existing.execution_attempt_count,
+                "failure_category": existing.failure_category,
+                "failure_message": existing.failure_message,
+                "last_attempt_hash": existing.last_attempt_hash,
+            }
+
     dest = check["destination"]
     now = timezone.now()
     execution, _ = ApplicationExecution.objects.update_or_create(
@@ -497,11 +640,14 @@ def authorize_preparation_execution(
             "authorized_payload_hash": live_hash,
             "is_authorized": True,
             "authorized_at": now,
-            "sensitive_acknowledged": bool(sensitive_acknowledged),
+            "sensitive_acknowledged": bool(sensitive_acknowledged) if check["requires_sensitive_ack"] else False,
+            "execution_stage": "",
+            "started_at": None,
             "intervention_reason": "",
             "intervention_details": {},
             "failure_category": "",
             "failure_message": "",
+            "submission_evidence": prior_evidence,
             "expires_at": None,
         },
     )

@@ -13,6 +13,7 @@ from .execution_auth import (
     compute_execution_payload_hash,
     default_execution_expiry,
     read_approved_resume_bytes,
+    recover_stale_application_executions,
     resolve_destination_connector_info,
     revalidate_execution_readiness_and_auth,
 )
@@ -23,18 +24,77 @@ from .submission_verifier import sanitize_evidence_text, verify_submission_outco
 
 logger = logging.getLogger(__name__)
 
-STALE_EXECUTING_SECONDS = 180
 
-
-def _fail_safe_result(execution: ApplicationExecution, *, status: str, category: str, message: str) -> ApplicationExecution:
+def _fail_safe_result(
+    execution: ApplicationExecution,
+    *,
+    status: str,
+    category: str,
+    message: str,
+    stage: str = "pre_submit",
+) -> ApplicationExecution:
     execution.status = status
+    execution.execution_stage = stage
     execution.failure_category = category[:64]
     execution.failure_message = sanitize_evidence_text(message, max_len=255)
     execution.is_authorized = False
-    if status in {ApplicationExecution.STATUS_FAILED, ApplicationExecution.STATUS_SKIPPED}:
-        execution.expires_at = default_execution_expiry()
+    execution.authorized_payload_hash = ""
+    execution.authorized_at = None
+    execution.sensitive_acknowledged = False
+    execution.expires_at = (
+        default_execution_expiry()
+        if status in {ApplicationExecution.STATUS_FAILED, ApplicationExecution.STATUS_SKIPPED}
+        else None
+    )
     execution.save()
     return execution
+
+
+@transaction.atomic
+def recover_execution_abort(execution_id: str, reason: str) -> str:
+    """Lock-safe worker abort/timeout recovery that never overwrites newer terminal outcomes."""
+    ex = (
+        ApplicationExecution.objects.select_for_update(of=("self",))
+        .filter(pk=execution_id)
+        .first()
+    )
+    if ex is None:
+        return "missing"
+
+    if ex.status not in {ApplicationExecution.STATUS_EXECUTING, ApplicationExecution.STATUS_QUEUED}:
+        return ex.status
+
+    clean_reason = sanitize_evidence_text(reason, max_len=255)
+    now = timezone.now()
+    ev = dict(ex.submission_evidence or {})
+    ev["aborted_at"] = now.isoformat()
+    ev["aborted_stage"] = ex.execution_stage or "unknown"
+
+    ex.is_authorized = False
+    ex.authorized_payload_hash = ""
+    ex.authorized_at = None
+    ex.sensitive_acknowledged = False
+    ex.submission_evidence = ev
+
+    if ex.status == ApplicationExecution.STATUS_QUEUED or ex.execution_stage == "pre_browser":
+        cat = "worker_unavailable" if ex.status == ApplicationExecution.STATUS_QUEUED else "worker_aborted_pre_submit"
+        ex.status = ApplicationExecution.STATUS_FAILED
+        ex.retry_blocked = False
+        ex.execution_stage = "pre_submit"
+        ex.failure_category = cat
+        ex.failure_message = clean_reason or "Worker stopped before browser submission began; safe to retry."
+        ex.expires_at = default_execution_expiry()
+    else:
+        ex.status = ApplicationExecution.STATUS_UNCERTAIN
+        ex.retry_blocked = True
+        ex.execution_stage = "post_submit"
+        ex.intervention_reason = "uncertain_outcome"
+        ex.intervention_details = {"message": clean_reason}
+        ex.failure_category = "worker_timeout_or_abort"
+        ex.failure_message = clean_reason or "Submission worker interrupted; verify destination status before retrying."
+        ex.expires_at = None
+    ex.save()
+    return ex.status
 
 
 @transaction.atomic
@@ -69,12 +129,10 @@ def start_application_execution(
             code="uncertain_retry_blocked",
         )
     if execution.status in {ApplicationExecution.STATUS_QUEUED, ApplicationExecution.STATUS_EXECUTING}:
-        stale_cutoff = now - timezone.timedelta(seconds=STALE_EXECUTING_SECONDS)
-        if execution.updated_at >= stale_cutoff:
-            raise ExecutionPreconditionError(
-                "Application execution is already running for this job.",
-                code="already_executing",
-            )
+        raise ExecutionPreconditionError(
+            "Application execution is already running for this job.",
+            code="already_executing",
+        )
 
     check = revalidate_execution_readiness_and_auth(
         preparation,
@@ -92,6 +150,8 @@ def start_application_execution(
 
     dest = check["destination"]
     execution.status = ApplicationExecution.STATUS_QUEUED
+    execution.execution_stage = "queued"
+    execution.started_at = None
     execution.destination_connector = dest["connector"]
     execution.destination_support = dest["support_level"]
     execution.target_url = dest["target_url"][:500]
@@ -110,9 +170,8 @@ def run_application_execution(
     *,
     runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ApplicationExecution | None:
-    """Execute one authorized application inside a worker lock and record verified temporary outcome."""
-    now = timezone.now()
-    stale_cutoff = now - timezone.timedelta(seconds=STALE_EXECUTING_SECONDS)
+    """Execute one queued & authorized application inside a strict worker claim lock."""
+    recover_stale_application_executions(execution_id=execution_id)
 
     with transaction.atomic():
         execution = (
@@ -132,9 +191,8 @@ def run_application_execution(
         if execution is None:
             return None
 
-        if execution.status == ApplicationExecution.STATUS_CONFIRMED or execution.retry_blocked or execution.status == ApplicationExecution.STATUS_UNCERTAIN:
-            return execution
-        if execution.status == ApplicationExecution.STATUS_EXECUTING and execution.updated_at >= stale_cutoff:
+        # Only claim rows cleanly in QUEUED state; never blind-rerun EXECUTING/UNCERTAIN/CONFIRMED/FAILED rows.
+        if execution.status != ApplicationExecution.STATUS_QUEUED:
             return execution
 
         prep = execution.preparation
@@ -152,6 +210,7 @@ def run_application_execution(
                     "authorization_required",
                     "authorization_invalidated",
                     "sensitive_acknowledgment_required",
+                    "sensitive_declaration_unapproved",
                     "stale_preparation",
                     "preparation_not_ready",
                 }
@@ -159,22 +218,39 @@ def run_application_execution(
             )
             return _fail_safe_result(execution, status=target_status, category=exc.code, message=str(exc))
 
+        now = timezone.now()
+        claimed_attempt = execution.execution_attempt_count + 1
         execution.status = ApplicationExecution.STATUS_EXECUTING
-        execution.execution_attempt_count += 1
+        execution.execution_stage = "pre_browser"
+        execution.started_at = now
+        execution.execution_attempt_count = claimed_attempt
         execution.last_attempt_hash = check["payload_hash"]
         execution.prepared_payload_hash = check["payload_hash"]
         execution.destination_connector = check["destination"]["connector"]
         execution.destination_support = check["destination"]["support_level"]
         execution.target_url = check["destination"]["target_url"][:500]
+        # Consume single-use authorization immediately upon claiming so no retry/redelivery can reuse it.
+        execution.is_authorized = False
+        execution.authorized_payload_hash = ""
+        execution.authorized_at = None
+        execution.sensitive_acknowledged = False
+        execution.expires_at = None
         execution.save(
             update_fields=[
                 "status",
+                "execution_stage",
+                "started_at",
                 "execution_attempt_count",
                 "last_attempt_hash",
                 "prepared_payload_hash",
                 "destination_connector",
                 "destination_support",
                 "target_url",
+                "is_authorized",
+                "authorized_payload_hash",
+                "authorized_at",
+                "sensitive_acknowledged",
+                "expires_at",
                 "updated_at",
             ]
         )
@@ -191,6 +267,8 @@ def run_application_execution(
     except ExecutionPreconditionError as exc:
         with transaction.atomic():
             locked = ApplicationExecution.objects.select_for_update(of=("self",)).get(pk=execution.pk)
+            if locked.status != ApplicationExecution.STATUS_EXECUTING or locked.execution_attempt_count != claimed_attempt:
+                return locked
             return _fail_safe_result(locked, status=ApplicationExecution.STATUS_FAILED, category=exc.code, message=str(exc))
 
     raw_result: dict[str, Any]
@@ -200,11 +278,20 @@ def run_application_execution(
         tmp_path = Path(tmp_dir) / safe_name
         tmp_path.write_bytes(resume_bytes)
         os.chmod(tmp_path, 0o600)
+        stage_file = str(Path(tmp_dir) / "stage.json")
+
+        ApplicationExecution.objects.filter(
+            pk=execution.pk,
+            status=ApplicationExecution.STATUS_EXECUTING,
+            execution_attempt_count=claimed_attempt,
+        ).update(execution_stage="browser_running", updated_at=timezone.now())
+
         try:
             raw_result = connector.execute(
                 job,
                 bundle=bundle,
                 resume_file_path=str(tmp_path),
+                stage_file=stage_file,
                 connection=dest_conn,
                 mode="submit",
                 runner=runner,
@@ -213,20 +300,33 @@ def run_application_execution(
             logger.exception("Unhandled connector execution exception execution_id=%s", execution.pk)
             raw_result = {
                 "submit_clicked": False,
+                "execution_stage": "pre_submit",
                 "error_category": "browser_crash",
                 "error_message": "Unexpected error executing destination connector.",
             }
 
-    verified = verify_submission_outcome(raw_result)
+    verified = verify_submission_outcome(raw_result, connector=connector.capabilities.key)
     verified["evidence"]["connector"] = connector.capabilities.key
     verified["evidence"]["support_level"] = connector.capabilities.support_level
-    verified["evidence"]["attempt_number"] = execution.execution_attempt_count
+    verified["evidence"]["attempt_number"] = claimed_attempt
     verified["evidence"]["resume_filename"] = filename
 
     finished_at = timezone.now()
     with transaction.atomic():
         locked = ApplicationExecution.objects.select_for_update(of=("self",)).get(pk=execution.pk)
+        if locked.status != ApplicationExecution.STATUS_EXECUTING or locked.execution_attempt_count != claimed_attempt:
+            logger.warning(
+                "Skipping stale execution writeback execution_id=%s status=%s attempt=%s",
+                locked.pk,
+                locked.status,
+                locked.execution_attempt_count,
+            )
+            return locked
+
         locked.status = verified["status"]
+        locked.execution_stage = verified["evidence"].get("execution_stage") or (
+            "post_submit" if verified["evidence"].get("submit_clicked") else "pre_submit"
+        )
         locked.retry_blocked = verified["retry_blocked"]
         locked.intervention_reason = verified["intervention_reason"][:64]
         locked.intervention_details = verified["intervention_details"]
@@ -235,12 +335,24 @@ def run_application_execution(
         locked.confirmation_reference = verified["confirmation_reference"][:120]
         locked.submission_evidence = verified["evidence"]
         locked.executed_at = finished_at
-        # Single-use authorization: require fresh explicit review before any subsequent attempt.
         locked.is_authorized = False
         locked.authorized_payload_hash = ""
         locked.authorized_at = None
         locked.sensitive_acknowledged = False
-        locked.expires_at = default_execution_expiry()
+        # Never auto-expire unresolved uncertain / pending intervention rows.
+        locked.expires_at = (
+            default_execution_expiry()
+            if (
+                not locked.retry_blocked
+                and locked.status
+                in {
+                    ApplicationExecution.STATUS_CONFIRMED,
+                    ApplicationExecution.STATUS_FAILED,
+                    ApplicationExecution.STATUS_SKIPPED,
+                }
+            )
+            else None
+        )
         locked.save()
 
     logger.info(
@@ -332,25 +444,34 @@ def resolve_uncertain_execution(
         if connector.capabilities.support_level == ApplicationExecution.SUPPORT_UNSUPPORTED:
             return execution
         raw_check = connector.inspect_uncertain(job, connection=dest_conn, runner=runner)
-        # Inspect ONLY checks destination read-only; treat as already_applied if explicit confirmation signals appear.
-        if raw_check.get("error_category") == "job_closed":
+        if raw_check.get("error_category"):
             with transaction.atomic():
                 locked = ApplicationExecution.objects.select_for_update(of=("self",)).get(pk=execution.pk)
+                if locked.status != ApplicationExecution.STATUS_UNCERTAIN:
+                    return locked
                 locked.submission_evidence = {
                     **(locked.submission_evidence or {}),
                     "destination_recheck": sanitize_evidence_text(str(raw_check.get("error_message") or ""), max_len=255),
-                    "rechecked_at": timezone.now().isoformat(),
+                    "destination_recheck_at": timezone.now().isoformat(),
+                    "recheck_outcome": "uncertain_error",
                 }
                 locked.save(update_fields=["submission_evidence", "updated_at"])
                 return locked
 
-        # Check explicit confirmation phrases or reference on inspected page without clicking submit
-        check_verified = verify_submission_outcome({**raw_check, "submit_clicked": True})
+        # Check explicit confirmation or "already applied" signals on inspected page without clicking submit
+        check_verified = verify_submission_outcome(
+            {**raw_check, "submit_clicked": True},
+            connector=connector.capabilities.key,
+            allow_already_applied=True,
+        )
         with transaction.atomic():
             locked = ApplicationExecution.objects.select_for_update(of=("self",)).get(pk=execution.pk)
+            if locked.status != ApplicationExecution.STATUS_UNCERTAIN:
+                return locked
             ev = dict(locked.submission_evidence or {})
             ev["destination_recheck_at"] = timezone.now().isoformat()
             ev["recheck_signals"] = check_verified["evidence"].get("matched_signals", [])
+            ev["recheck_outcome"] = check_verified["status"]
             if check_verified["status"] == ApplicationExecution.STATUS_CONFIRMED:
                 locked.status = ApplicationExecution.STATUS_CONFIRMED
                 locked.retry_blocked = False

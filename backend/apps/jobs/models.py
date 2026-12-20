@@ -963,6 +963,7 @@ class ApplicationExecution(models.Model):
 
     execution_attempt_count = models.PositiveIntegerField(default=0)
     last_attempt_hash = models.CharField(max_length=64, blank=True)
+    execution_stage = models.CharField(max_length=32, blank=True, default="")
     retry_blocked = models.BooleanField(default=False)
 
     intervention_reason = models.CharField(max_length=64, blank=True)
@@ -974,6 +975,7 @@ class ApplicationExecution(models.Model):
     submission_evidence = models.JSONField(default=dict, blank=True)
     confirmation_reference = models.CharField(max_length=120, blank=True)
 
+    started_at = models.DateTimeField(null=True, blank=True)
     executed_at = models.DateTimeField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
