@@ -288,12 +288,21 @@ def register_resume_prompts() -> None:
 register_resume_prompts()
 
 
-def redact_resume_pii(raw_text: str, extraction: ResumeExtraction | None = None) -> str:
+def redact_resume_pii(
+    raw_text: str,
+    extraction: ResumeExtraction | None = None,
+    *,
+    user=None,
+    profile: CandidateProfile | None = None,
+) -> str:
     """Strip direct contact identifiers before sending resume text to external AI."""
     redacted = EMAIL_RE.sub("[REDACTED_EMAIL]", raw_text or "")
     redacted = PHONE_RE.sub("[REDACTED_PHONE]", redacted)
     redacted = LINKEDIN_RE.sub("[REDACTED_LINKEDIN]", redacted)
     redacted = GITHUB_RE.sub("[REDACTED_GITHUB]", redacted)
+
+    if profile is None and user is not None:
+        profile = CandidateProfile.objects.filter(user=user).first()
 
     personal_sources: list[dict[str, Any]] = []
     if extraction is not None:
@@ -302,16 +311,46 @@ def redact_resume_pii(raw_text: str, extraction: ResumeExtraction | None = None)
             if isinstance(data, dict) and isinstance(data.get("personal"), dict):
                 personal_sources.append(data["personal"])
 
+    if profile is not None:
+        personal_sources.append(
+            {
+                "full_name": profile.full_name,
+                "contact_email": profile.contact_email,
+                "phone": profile.phone,
+                "location": ", ".join(p for p in (profile.city, profile.state, profile.country) if p),
+                "linkedin_url": profile.linkedin_url,
+                "github_url": profile.github_url,
+                "portfolio_url": profile.portfolio_url,
+                "other_url": profile.other_url,
+            }
+        )
+    if user is not None and getattr(user, "email", ""):
+        personal_sources.append({"contact_email": user.email})
+
     for personal in personal_sources:
         for field_name, placeholder in (
             ("full_name", "[CANDIDATE_NAME]"),
             ("contact_email", "[REDACTED_EMAIL]"),
             ("phone", "[REDACTED_PHONE]"),
             ("location", "[REDACTED_LOCATION]"),
+            ("linkedin_url", "[REDACTED_LINKEDIN]"),
+            ("github_url", "[REDACTED_GITHUB]"),
+            ("portfolio_url", "[REDACTED_URL]"),
+            ("other_url", "[REDACTED_URL]"),
         ):
             val = str(personal.get(field_name) or "").strip()
             if len(val) >= 3:
                 redacted = re.sub(re.escape(val), placeholder, redacted, flags=re.IGNORECASE)
+        full_name = str(personal.get("full_name") or "").strip()
+        for part in re.split(r"[\s,]+", full_name):
+            part_clean = part.strip(" .'-")
+            if len(part_clean) >= 4:
+                redacted = re.sub(
+                    rf"(?<![A-Za-z0-9]){re.escape(part_clean)}(?![A-Za-z0-9])",
+                    "[CANDIDATE_NAME]",
+                    redacted,
+                    flags=re.IGNORECASE,
+                )
 
     redacted = re.sub(r"\n{3,}", "\n\n", redacted).strip()
     if len(redacted) > MAX_RESUME_ANALYSIS_CHARS:
@@ -336,7 +375,7 @@ def run_resume_intelligence(intelligence: ResumeIntelligence) -> tuple[AIRespons
         raise ResumeIntelligenceError("Extracted resume text is empty or too short for AI analysis.")
 
     content_hash = sha256_text(raw_text)
-    sanitized_text = redact_resume_pii(raw_text, extraction=extraction)
+    sanitized_text = redact_resume_pii(raw_text, extraction=extraction, user=intelligence.resume.user)
     response = AIService().execute(
         prompt_name=RESUME_ANALYSIS_PROMPT_NAME,
         prompt_version=RESUME_ANALYSIS_PROMPT_VERSION,

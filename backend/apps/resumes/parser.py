@@ -13,7 +13,7 @@ MAX_EXTRACTED_TEXT_CHARS = 250_000
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,5}\)?[\s.-]?)\d{3,5}[\s.-]?\d{4,5}(?!\d)")
-LINKEDIN_RE = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9_.-]+/?", re.IGNORECASE)
+LINKEDIN_RE = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)*linkedin\.com/in/[A-Za-z0-9_.-]+/?", re.IGNORECASE)
 GITHUB_RE = re.compile(r"(?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9_.-]+/?", re.IGNORECASE)
 BULLET_PREFIX_RE = re.compile(r"^\s*[-*•▪◦‣–—]+\s*")
 GRADE_RE = re.compile(
@@ -261,13 +261,14 @@ def _parse_single_date(token: str) -> str | None:
     text = token.strip().rstrip(".")
     if re.fullmatch(r"\d{4}-\d{2}", text):
         year, month = map(int, text.split("-"))
-        if 1 <= month <= 12:
+        if 1 <= year <= 9999 and 1 <= month <= 12:
             return date(year, month, 1).isoformat()
     match = re.fullmatch(r"([A-Za-z]+)\.?\s+(\d{4})", text)
     if match:
+        year = int(match.group(2))
         month = MONTH_MAP.get(match.group(1).lower())
-        if month:
-            return date(int(match.group(2)), month, 1).isoformat()
+        if month and 1 <= year <= 9999:
+            return date(year, month, 1).isoformat()
     return None
 
 
@@ -307,10 +308,11 @@ def _extract_personal(header_lines: list[str], full_text: str, uncertain: list[d
 
     name = ""
     for line in header_lines[:6]:
-        clean = BULLET_PREFIX_RE.sub("", line).strip()
+        candidate = line.split("|", 1)[0].strip() if "|" in line and "@" not in line.split("|", 1)[0] else line
+        clean = BULLET_PREFIX_RE.sub("", candidate).strip()
         if not clean or "@" in clean or "http" in clean.lower():
             continue
-        if any(ch.isdigit() for ch in clean) or "|" in clean:
+        if any(ch.isdigit() for ch in clean):
             continue
         words = clean.split()
         if 2 <= len(words) <= 4 and len(clean) <= 60 and all(re.match(r"^[A-Za-z.'-]+$", w) for w in words):

@@ -61,6 +61,10 @@ class AIService:
             1,
             int(getattr(settings, "AI_DAILY_REQUEST_LIMIT", 200) if daily_request_limit is None else daily_request_limit),
         )
+        raw_user_min = getattr(settings, "AI_USER_RATE_LIMIT_PER_MINUTE", 10)
+        raw_user_day = getattr(settings, "AI_USER_DAILY_REQUEST_LIMIT", 100)
+        self.user_rate_limit_per_minute = max(1, min(self.rate_limit_per_minute, int(raw_user_min)))
+        self.user_daily_request_limit = max(1, min(self.daily_request_limit, int(raw_user_day)))
         self.cache_ttl_seconds = max(
             0,
             int(getattr(settings, "AI_CACHE_TTL_SECONDS", 3600) if cache_ttl_seconds is None else cache_ttl_seconds),
@@ -103,6 +107,21 @@ class AIService:
             status__in=BILLABLE_STATUSES,
             created_at__gte=now - timedelta(days=1),
         ).count()
+        minute_remaining = max(0, self.rate_limit_per_minute - minute_used)
+        daily_remaining = max(0, self.daily_request_limit - daily_used)
+        if user is not None:
+            user_min_used = AIUsageRecord.objects.filter(
+                user=user,
+                status__in=BILLABLE_STATUSES,
+                created_at__gte=now - timedelta(minutes=1),
+            ).count()
+            user_day_used = AIUsageRecord.objects.filter(
+                user=user,
+                status__in=BILLABLE_STATUSES,
+                created_at__gte=now - timedelta(days=1),
+            ).count()
+            minute_remaining = min(minute_remaining, max(0, self.user_rate_limit_per_minute - user_min_used))
+            daily_remaining = min(daily_remaining, max(0, self.user_daily_request_limit - user_day_used))
 
         return {
             "total_requests": qs.count(),
@@ -119,8 +138,8 @@ class AIService:
             "input_tokens": int(totals["input_tokens"] or 0),
             "output_tokens": int(totals["output_tokens"] or 0),
             "total_tokens": int(totals["total_tokens"] or 0),
-            "minute_quota_remaining": max(0, self.rate_limit_per_minute - minute_used),
-            "daily_quota_remaining": max(0, self.daily_request_limit - daily_used),
+            "minute_quota_remaining": minute_remaining,
+            "daily_quota_remaining": daily_remaining,
         }
 
     @staticmethod
@@ -157,18 +176,20 @@ class AIService:
 
     def _try_get_cached(self, *, request_hash: str, template: PromptTemplate) -> tuple[str, str, dict[str, Any]] | None:
         try:
-            cached = AICacheEntry.objects.filter(
-                cache_key=request_hash,
-                expires_at__gt=timezone.now(),
-            ).first()
-            if cached is None:
-                return None
-            validated = validate_structured_output(cached.response_data, template.response_schema)
-            return cached.provider, cached.model_id, validated
+            with transaction.atomic():
+                cached = AICacheEntry.objects.filter(
+                    cache_key=request_hash,
+                    expires_at__gt=timezone.now(),
+                ).first()
+                if cached is None:
+                    return None
+                validated = validate_structured_output(cached.response_data, template.response_schema)
+                return cached.provider, cached.model_id, validated
         except AIValidationError:
             logger.warning("Discarding invalid cached AI entry key=%s", request_hash[:12])
             try:
-                AICacheEntry.objects.filter(cache_key=request_hash).delete()
+                with transaction.atomic():
+                    AICacheEntry.objects.filter(cache_key=request_hash).delete()
             except DatabaseError:
                 pass
             return None
@@ -186,17 +207,18 @@ class AIService:
         validated_data: dict[str, Any],
     ) -> None:
         try:
-            self.purge_expired_cache()
-            AICacheEntry.objects.update_or_create(
-                cache_key=request_hash,
-                defaults={
-                    "provider": provider,
-                    "model_id": model_id,
-                    "prompt_version": template.version,
-                    "response_data": validated_data,
-                    "expires_at": timezone.now() + timedelta(seconds=self.cache_ttl_seconds),
-                },
-            )
+            with transaction.atomic():
+                self.purge_expired_cache()
+                AICacheEntry.objects.update_or_create(
+                    cache_key=request_hash,
+                    defaults={
+                        "provider": provider,
+                        "model_id": model_id,
+                        "prompt_version": template.version,
+                        "response_data": validated_data,
+                        "expires_at": timezone.now() + timedelta(seconds=self.cache_ttl_seconds),
+                    },
+                )
         except DatabaseError:
             logger.warning("AI cache store failed for key=%s", request_hash[:12])
 
@@ -212,23 +234,38 @@ class AIService:
                 status__in=BILLABLE_STATUSES,
                 created_at__gte=now - timedelta(minutes=1),
             ).count()
+            daily_count = AIUsageRecord.objects.filter(
+                status__in=BILLABLE_STATUSES,
+                created_at__gte=now - timedelta(days=1),
+            ).count()
             if minute_count >= self.rate_limit_per_minute:
                 exceeded = ("rate_limit_per_minute", "AI per-minute rate limit exceeded. Try again shortly.")
-            else:
-                daily_count = AIUsageRecord.objects.filter(
+            elif daily_count >= self.daily_request_limit:
+                exceeded = ("daily_request_limit", "AI daily request budget limit reached.")
+            elif user is not None:
+                user_minute = AIUsageRecord.objects.filter(
+                    user=user,
+                    status__in=BILLABLE_STATUSES,
+                    created_at__gte=now - timedelta(minutes=1),
+                ).count()
+                user_daily = AIUsageRecord.objects.filter(
+                    user=user,
                     status__in=BILLABLE_STATUSES,
                     created_at__gte=now - timedelta(days=1),
                 ).count()
-                if daily_count >= self.daily_request_limit:
-                    exceeded = ("daily_request_limit", "AI daily request budget limit reached.")
-                else:
-                    return AIUsageRecord.objects.create(
-                        user=user,
-                        task_type=template.name,
-                        prompt_version=template.version,
-                        request_hash=request_hash,
-                        status=AIUsageRecord.STATUS_IN_FLIGHT,
-                    )
+                if user_minute >= self.user_rate_limit_per_minute:
+                    exceeded = ("rate_limit_per_minute", "Per-user AI per-minute limit exceeded. Try again shortly.")
+                elif user_daily >= self.user_daily_request_limit:
+                    exceeded = ("daily_request_limit", "Per-user AI daily quota limit reached.")
+
+            if exceeded is None:
+                return AIUsageRecord.objects.create(
+                    user=user,
+                    task_type=template.name,
+                    prompt_version=template.version,
+                    request_hash=request_hash,
+                    status=AIUsageRecord.STATUS_IN_FLIGHT,
+                )
 
         category, message = exceeded
         self._record_usage(

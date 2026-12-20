@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from typing import Any
 
@@ -62,6 +63,8 @@ def _validate_field(name: str, value: Any, spec: dict[str, Any]) -> Any:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise AIValidationError(f"Field '{name}' must be a number.", category="schema_mismatch")
         num = float(value)
+        if not math.isfinite(num):
+            raise AIValidationError(f"Field '{name}' must be a finite number.", category="schema_mismatch")
         if "min" in spec and num < spec["min"]:
             raise AIValidationError(f"Field '{name}' is below minimum {spec['min']}.", category="schema_mismatch")
         if "max" in spec and num > spec["max"]:
@@ -219,7 +222,7 @@ def verify_and_scrub_evidence(
                         if isinstance(item, dict):
                             quote = str(item.get("evidence") or "").strip()
                             item_name = str(item.get("name") or "").strip()
-                            if quote and not _evidence_exists(norm_source, quote) and not _token_exists(norm_source, item_name):
+                            if (not quote or not _evidence_exists(norm_source, quote)) and not _token_exists(norm_source, item_name):
                                 warnings.append(
                                     {
                                         "path": sub_path,

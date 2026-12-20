@@ -145,14 +145,55 @@ class ResumeExtractionUpdateSerializer(serializers.Serializer):
             raise serializers.ValidationError(f"Unsupported sections: {', '.join(sorted(unknown))}")
 
         for key in REVIEW_DICT_KEYS:
-            if key in value and not isinstance(value[key], dict):
-                raise serializers.ValidationError(f"'{key}' must be an object.")
+            if key in value:
+                section = value[key]
+                if not isinstance(section, dict):
+                    raise serializers.ValidationError(f"'{key}' must be an object.")
+                for sub_k, sub_v in section.items():
+                    if sub_v is not None and not isinstance(sub_v, str):
+                        raise serializers.ValidationError(f"'{key}.{sub_k}' must be a string.")
+                    if isinstance(sub_v, str) and len(sub_v) > 500:
+                        raise serializers.ValidationError(f"'{key}.{sub_k}' exceeds maximum length.")
         for key in REVIEW_STR_KEYS:
-            if key in value and not isinstance(value[key], str):
-                raise serializers.ValidationError(f"'{key}' must be a string.")
+            if key in value:
+                if not isinstance(value[key], str):
+                    raise serializers.ValidationError(f"'{key}' must be a string.")
+                if len(value[key]) > 10000:
+                    raise serializers.ValidationError(f"'{key}' exceeds maximum length.")
+        simple_list_keys = {"technical_skills", "non_technical_skills", "languages"}
         for key in REVIEW_LIST_KEYS:
-            if key in value and not isinstance(value[key], list):
+            if key not in value:
+                continue
+            items = value[key]
+            if not isinstance(items, list):
                 raise serializers.ValidationError(f"'{key}' must be a list.")
+            if len(items) > 200:
+                raise serializers.ValidationError(f"'{key}' exceeds maximum item count.")
+            if key in simple_list_keys:
+                for idx, item in enumerate(items):
+                    if isinstance(item, str):
+                        continue
+                    if isinstance(item, dict):
+                        name_val = item.get("name")
+                        prof_val = item.get("proficiency")
+                        if name_val is not None and not isinstance(name_val, str):
+                            raise serializers.ValidationError(f"'{key}[{idx}].name' must be a string.")
+                        if prof_val is not None and not isinstance(prof_val, str):
+                            raise serializers.ValidationError(f"'{key}[{idx}].proficiency' must be a string.")
+                        continue
+                    raise serializers.ValidationError(f"Each entry in '{key}' must be a string or object.")
+            else:
+                for idx, item in enumerate(items):
+                    if not isinstance(item, dict):
+                        raise serializers.ValidationError(f"Each entry in '{key}' must be an object.")
+                    for f_key, f_val in item.items():
+                        if f_val is None or isinstance(f_val, (str, bool)):
+                            continue
+                        if f_key == "tech_stack" and isinstance(f_val, list) and all(isinstance(t, str) for t in f_val):
+                            continue
+                        raise serializers.ValidationError(
+                            f"Invalid value type for '{key}[{idx}].{f_key}'."
+                        )
         return value
 
 

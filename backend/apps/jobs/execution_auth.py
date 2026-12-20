@@ -355,6 +355,7 @@ def revalidate_execution_readiness_and_auth(
     *,
     require_authorization: bool = True,
     verify_resume_bytes: bool = False,
+    persist_readiness: bool = True,
 ) -> dict[str, Any]:
     """Strictly verify all Phase 9 readiness gates, job validity, and exact payload authorization."""
     job = CanonicalJob.objects.select_related("analysis").filter(pk=preparation.canonical_job_id).first()
@@ -379,8 +380,9 @@ def revalidate_execution_readiness_and_auth(
             code="stale_preparation",
         )
 
-    compute_preparation_readiness(preparation)
-    preparation.refresh_from_db()
+    compute_preparation_readiness(preparation, persist=persist_readiness)
+    if persist_readiness:
+        preparation.refresh_from_db()
 
     if (
         preparation.evaluation is None
@@ -568,6 +570,7 @@ def authorize_preparation_execution(
     expected_content_hash: str = "",
     sensitive_acknowledged: bool = False,
 ) -> ApplicationExecution:
+    ApplicationPreparation.objects.select_for_update().get(pk=preparation.pk)
     cleanup_expired_application_executions(user=preparation.user)
 
     existing = (
@@ -671,30 +674,38 @@ def _invalidate_executions_for_user(user_id: int | None) -> None:
 
 
 def _check_and_invalidate(executions) -> None:
-    for ex in executions:
-        if ex.status in {
-            ApplicationExecution.STATUS_EXECUTING,
-            ApplicationExecution.STATUS_QUEUED,
-            ApplicationExecution.STATUS_CONFIRMED,
-            ApplicationExecution.STATUS_UNCERTAIN,
-        }:
-            continue
-        live_hash = compute_execution_payload_hash(ex.preparation)
-        if ex.prepared_payload_hash != live_hash or (ex.is_authorized and ex.authorized_payload_hash != live_hash):
-            updates = {"prepared_payload_hash": live_hash}
-            if ex.is_authorized:
-                updates.update(
-                    {
-                        "is_authorized": False,
-                        "authorized_payload_hash": "",
-                        "authorized_at": None,
-                        "sensitive_acknowledged": False,
-                        "failure_category": "authorization_invalidated",
-                        "failure_message": "Application content changed after authorization.",
-                        "status": ApplicationExecution.STATUS_AWAITING_AUTHORIZATION,
-                    }
-                )
-            ApplicationExecution.objects.filter(pk=ex.pk).update(**updates)
+    exec_ids = [ex.pk for ex in executions]
+    for ex_id in exec_ids:
+        with transaction.atomic():
+            ex = (
+                _execution_invalidation_queryset()
+                .select_for_update(of=("self",))
+                .filter(pk=ex_id)
+                .first()
+            )
+            if ex is None or ex.status in {
+                ApplicationExecution.STATUS_EXECUTING,
+                ApplicationExecution.STATUS_QUEUED,
+                ApplicationExecution.STATUS_CONFIRMED,
+                ApplicationExecution.STATUS_UNCERTAIN,
+            }:
+                continue
+            live_hash = compute_execution_payload_hash(ex.preparation)
+            if ex.prepared_payload_hash != live_hash or (ex.is_authorized and ex.authorized_payload_hash != live_hash):
+                updates = {"prepared_payload_hash": live_hash}
+                if ex.is_authorized:
+                    updates.update(
+                        {
+                            "is_authorized": False,
+                            "authorized_payload_hash": "",
+                            "authorized_at": None,
+                            "sensitive_acknowledged": False,
+                            "failure_category": "authorization_invalidated",
+                            "failure_message": "Application content changed after authorization.",
+                            "status": ApplicationExecution.STATUS_AWAITING_AUTHORIZATION,
+                        }
+                    )
+                ApplicationExecution.objects.filter(pk=ex.pk, status=ex.status).update(**updates)
 
 
 def _on_execution_material_change(sender, instance, **kwargs) -> None:

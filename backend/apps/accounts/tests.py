@@ -359,3 +359,74 @@ class AccountsAuthTests(APITestCase):
 
         retry = self.client.post(self.verify_url, {"email": "atomic@example.com", "otp": code}, format="json")
         self.assertEqual(retry.status_code, status.HTTP_200_OK)
+
+
+class Phase12AccountHardeningTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_spoofed_xff_does_not_bypass_throttle_when_num_proxies_zero(self):
+        rate_override = {
+            **settings.REST_FRAMEWORK,
+            "NUM_PROXIES": 0,
+        }
+        with override_settings(REST_FRAMEWORK=rate_override):
+            for idx in range(10):
+                res = self.client.post(
+                    reverse("auth-register"),
+                    {"email": f"p12.xff{idx}@example.com", "password": "StrongPassword!99"},
+                    format="json",
+                    REMOTE_ADDR="127.0.0.1",
+                    HTTP_X_FORWARDED_FOR=f"198.51.100.{idx + 1}",
+                )
+                self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+            blocked = self.client.post(
+                reverse("auth-register"),
+                {"email": "p12.xff.blocked@example.com", "password": "StrongPassword!99"},
+                format="json",
+                REMOTE_ADDR="127.0.0.1",
+                HTTP_X_FORWARDED_FOR="198.51.100.99",
+            )
+        self.assertEqual(blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_uniform_otp_errors_and_reset_password_validation_and_integrity_error(self):
+        self.client.post(
+            reverse("auth-register"),
+            {"email": "p12.otp@example.com", "password": "StrongPassword!99"},
+            format="json",
+        )
+        # Missing account vs invalid code vs locked code all return identical message
+        missing_res = self.client.post(
+            reverse("auth-verify-email"),
+            {"email": "p12.missing@example.com", "otp": "000000"},
+            format="json",
+        )
+        wrong_res = self.client.post(
+            reverse("auth-verify-email"),
+            {"email": "p12.otp@example.com", "otp": "000000"},
+            format="json",
+        )
+        self.assertEqual(missing_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(wrong_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(missing_res.json(), wrong_res.json())
+
+        # Weak password checked consistently even when account does not exist
+        weak_reset = self.client.post(
+            reverse("auth-password-reset-confirm"),
+            {"email": "p12.missing@example.com", "otp": "123456", "new_password": "123"},
+            format="json",
+        )
+        self.assertEqual(weak_reset.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("new_password", weak_reset.json())
+
+        # IntegrityError race during registration returns clean 400 rather than 500
+        from django.db import IntegrityError
+
+        with patch("apps.accounts.views.User.objects.create_user", side_effect=IntegrityError("dup key")):
+            dup_res = self.client.post(
+                reverse("auth-register"),
+                {"email": "p12.race@example.com", "password": "StrongPassword!99"},
+                format="json",
+            )
+        self.assertEqual(dup_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", dup_res.json())

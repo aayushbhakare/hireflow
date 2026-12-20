@@ -354,3 +354,54 @@ class PortalResumeStateTests(APITestCase):
         self.assertEqual(cleared.status_code, status.HTTP_200_OK)
         self.assertEqual(cleared.json()["status"], PortalResumeState.STATUS_UNKNOWN)
         self.assertFalse(cleared.json()["user_confirmed"])
+
+
+class Phase12PortalHardeningTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="portal.p12@example.com",
+            password="StrongPassword!1",
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_portal_url_ssrf_cookie_expiry_domain_and_uuid_validation(self):
+        # Non-public / hex / localhost portal_url must fail 400
+        for bad_url in (
+            "https://localhost/jobs",
+            "https://169.254.169.254/latest",
+            "https://0x7f000001/jobs",
+        ):
+            res = self.client.post(
+                reverse("portal-list-create"),
+                {"portal": "company_portal", "portal_url": bad_url},
+                format="json",
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, bad_url)
+
+        conn_res = self.client.post(reverse("portal-list-create"), {"portal": "naukri"}, format="json")
+        self.assertIn(conn_res.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        naukri_id = conn_res.json()["id"]
+
+        fernet_key = Fernet.generate_key().decode("utf-8")
+        with override_settings(PORTAL_ENCRYPTION_KEY=fernet_key):
+            # Cross-domain cookie rejected on naukri connection
+            cross_domain = self.client.post(
+                reverse("portal-session", args=[naukri_id]),
+                {"cookies": [{"name": "sid", "value": "x", "domain": ".evil.com"}]},
+                format="json",
+            )
+            self.assertEqual(cross_domain.status_code, status.HTTP_400_BAD_REQUEST)
+
+            # Millisecond / overflow cookie expires rejected 400 cleanly
+            for bad_exp in (1767225600000, 9999999999999999, "nan"):
+                exp_res = self.client.post(
+                    reverse("portal-session", args=[naukri_id]),
+                    {"cookies": [{"name": "sid", "value": "x", "domain": ".naukri.com", "expires": bad_exp}]},
+                    format="json",
+                )
+                self.assertEqual(exp_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Malformed non-UUID recommended_resume_id returns 400 instead of 500
+        bad_uuid = self.client.get(reverse("portal-resume-state", args=[naukri_id]) + "?recommended_resume_id=not-a-uuid")
+        self.assertEqual(bad_uuid.status_code, status.HTTP_400_BAD_REQUEST)

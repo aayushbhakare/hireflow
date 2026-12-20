@@ -829,55 +829,66 @@ def create_or_reuse_tailored_resume(
 
 def approve_tailored_resume(tailored: TailoredResume) -> TailoredResume:
     """Explicitly approve a tailored resume proposal and write a separate private downloadable export."""
-    if not tailored.proposed_plain_text and not tailored.proposed_sections:
-        raise ValueError("Cannot approve an empty tailored resume proposal.")
+    with transaction.atomic():
+        locked = (
+            TailoredResume.objects.select_for_update(of=("self",))
+            .select_related("source_resume", "canonical_job", "user")
+            .get(pk=tailored.pk)
+        )
+        if not locked.proposed_plain_text and not locked.proposed_sections:
+            raise ValueError("Cannot approve an empty tailored resume proposal.")
 
-    content_hash = compute_tailored_content_hash(
-        tailored.proposed_title,
-        tailored.proposed_sections,
-        tailored.proposed_plain_text,
-    )
-    storage = get_resume_storage()
-    backend_name = "supabase" if isinstance(storage, SupabaseResumeStorage) else "local"
-    storage_key = f"users/{tailored.user_id}/tailored/{tailored.id}_{content_hash[:12]}.docx"
-    payload_bytes = render_tailored_docx_bytes(tailored)
+        content_hash = compute_tailored_content_hash(
+            locked.proposed_title,
+            locked.proposed_sections,
+            locked.proposed_plain_text,
+        )
+        storage = get_resume_storage()
+        backend_name = "supabase" if isinstance(storage, SupabaseResumeStorage) else "local"
+        storage_key = f"users/{locked.user_id}/tailored/{locked.id}_{content_hash[:12]}.docx"
+        payload_bytes = render_tailored_docx_bytes(locked)
 
-    old_key = tailored.storage_key
-    old_backend = tailored.storage_backend
-    storage.save(
-        storage_key,
-        payload_bytes,
-        content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    )
-    if old_key and old_key != storage_key:
-        try:
-            get_resume_storage(old_backend or None).delete(old_key)
-        except ResumeStorageError:
-            logger.warning("Failed to remove previous tailored export key=%s", old_key)
+        old_key = locked.storage_key
+        old_backend = locked.storage_backend
+        storage.save(
+            storage_key,
+            payload_bytes,
+            content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        if old_key and old_key != storage_key:
+            def _cleanup_old():
+                try:
+                    get_resume_storage(old_backend or None).delete(old_key)
+                except ResumeStorageError:
+                    logger.warning("Failed to remove previous tailored export key=%s", old_key)
 
-    tailored.content_hash = content_hash
-    tailored.approved_content_hash = content_hash
-    tailored.is_approved = True
-    tailored.status = TailoredResume.STATUS_APPROVED
-    tailored.approved_at = timezone.now()
-    tailored.rejected_at = None
-    tailored.rejected_reason = ""
-    tailored.storage_backend = backend_name
-    tailored.storage_key = storage_key
-    tailored.save()
-    return tailored
+            transaction.on_commit(_cleanup_old)
+
+        locked.content_hash = content_hash
+        locked.approved_content_hash = content_hash
+        locked.is_approved = True
+        locked.status = TailoredResume.STATUS_APPROVED
+        locked.approved_at = timezone.now()
+        locked.rejected_at = None
+        locked.rejected_reason = ""
+        locked.storage_backend = backend_name
+        locked.storage_key = storage_key
+        locked.save()
+        return locked
 
 
 def reject_tailored_resume(tailored: TailoredResume, *, reason: str = "") -> TailoredResume:
     """Explicitly reject a tailored resume proposal without modifying the original Resume."""
-    tailored.is_approved = False
-    tailored.approved_content_hash = ""
-    tailored.approved_at = None
-    tailored.status = TailoredResume.STATUS_REJECTED
-    tailored.rejected_reason = (reason or "").strip()[:255]
-    tailored.rejected_at = timezone.now()
-    tailored.save()
-    return tailored
+    with transaction.atomic():
+        locked = TailoredResume.objects.select_for_update(of=("self",)).get(pk=tailored.pk)
+        locked.is_approved = False
+        locked.approved_content_hash = ""
+        locked.approved_at = None
+        locked.status = TailoredResume.STATUS_REJECTED
+        locked.rejected_reason = (reason or "").strip()[:255]
+        locked.rejected_at = timezone.now()
+        locked.save()
+        return locked
 
 
 def update_tailored_resume_proposal(
@@ -887,39 +898,45 @@ def update_tailored_resume_proposal(
     proposed_sections: dict[str, Any] | None = None,
 ) -> TailoredResume:
     """Update tailored sections/title; any content change automatically clears prior approval."""
-    title = (proposed_title if proposed_title is not None else tailored.proposed_title).strip()[:255]
-    sections = proposed_sections if proposed_sections is not None else tailored.proposed_sections
-
-    # Validate proposed skills against verified profile/source corpus to block fabricated edits.
-    if tailored.source_resume is not None:
-        cand = build_candidate_evidence_snapshot(tailored.user)
-        cleaned, warnings = _scrub_tailored_proposal(
-            {"proposed_sections": sections},
-            cand,
-            tailored.source_resume,
+    with transaction.atomic():
+        locked = (
+            TailoredResume.objects.select_for_update(of=("self",))
+            .select_related("source_resume", "canonical_job", "user")
+            .get(pk=tailored.pk)
         )
-        sections = cleaned["proposed_sections"]
-        if warnings:
-            tailored.evidence_warnings = list(dict.fromkeys([*(tailored.evidence_warnings or []), *warnings]))
+        title = (proposed_title if proposed_title is not None else locked.proposed_title).strip()[:255]
+        sections = proposed_sections if proposed_sections is not None else locked.proposed_sections
 
-    source_title = tailored.source_resume.title if tailored.source_resume else "Library Resume"
-    plain_text = render_tailored_plain_text(
-        proposed_title=title,
-        proposed_sections=sections,
-        source_resume_title=source_title,
-        job_title=tailored.canonical_job.title,
-        company_name=tailored.canonical_job.company_name,
-    )
-    new_hash = compute_tailored_content_hash(title, sections, plain_text)
+        # Validate proposed skills against verified profile/source corpus to block fabricated edits.
+        if locked.source_resume is not None:
+            cand = build_candidate_evidence_snapshot(locked.user)
+            cleaned, warnings = _scrub_tailored_proposal(
+                {"proposed_sections": sections},
+                cand,
+                locked.source_resume,
+            )
+            sections = cleaned["proposed_sections"]
+            if warnings:
+                locked.evidence_warnings = list(dict.fromkeys([*(locked.evidence_warnings or []), *warnings]))
 
-    tailored.proposed_title = title
-    tailored.proposed_sections = sections
-    tailored.proposed_plain_text = plain_text
-    tailored.content_hash = new_hash
-    if tailored.is_approved and new_hash != tailored.approved_content_hash:
-        tailored.is_approved = False
-        tailored.approved_content_hash = ""
-        tailored.approved_at = None
-        tailored.status = TailoredResume.STATUS_PROPOSED
-    tailored.save()
-    return tailored
+        source_title = locked.source_resume.title if locked.source_resume else "Library Resume"
+        plain_text = render_tailored_plain_text(
+            proposed_title=title,
+            proposed_sections=sections,
+            source_resume_title=source_title,
+            job_title=locked.canonical_job.title,
+            company_name=locked.canonical_job.company_name,
+        )
+        new_hash = compute_tailored_content_hash(title, sections, plain_text)
+
+        locked.proposed_title = title
+        locked.proposed_sections = sections
+        locked.proposed_plain_text = plain_text
+        locked.content_hash = new_hash
+        if locked.is_approved and new_hash != locked.approved_content_hash:
+            locked.is_approved = False
+            locked.approved_content_hash = ""
+            locked.approved_at = None
+            locked.status = TailoredResume.STATUS_PROPOSED
+        locked.save()
+        return locked

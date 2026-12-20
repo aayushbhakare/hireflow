@@ -69,6 +69,7 @@ class JobDescriptionAnalysisListCreateView(APIView):
         )
         if should_enqueue:
             enqueue_job_analysis(str(analysis.id), force=data["refresh"])
+            analysis.refresh_from_db()
             return Response(JobDescriptionDetailSerializer(analysis).data, status=status.HTTP_202_ACCEPTED)
 
         http_status = (
@@ -113,6 +114,7 @@ class JobDescriptionAnalysisRetryView(APIView):
             analysis.error_message = ""
             analysis.save(update_fields=["status", "error_message", "updated_at"])
             enqueue_job_analysis(str(analysis.id), force=True)
+        analysis.refresh_from_db()
 
         return Response(JobDescriptionDetailSerializer(analysis).data, status=status.HTTP_202_ACCEPTED)
 
@@ -456,6 +458,7 @@ class JobEvaluateView(APIView):
         evaluation, should_enqueue = request_job_evaluation(user=request.user, job=job, refresh=refresh)
         if should_enqueue:
             enqueue_job_evaluation(str(evaluation.id), force=refresh)
+            evaluation.refresh_from_db()
         base_state = compute_user_evaluation_base_state(request.user)
         payload = JobEvaluationDetailSerializer(evaluation, context={"eval_base_state": base_state}).data
         payload["reused"] = not should_enqueue and evaluation.status == JobEvaluation.STATUS_COMPLETED
@@ -507,6 +510,7 @@ class JobEvaluationRetryView(APIView):
             evaluation.error_message = ""
             evaluation.save(update_fields=["status", "error_message", "updated_at"])
             enqueue_job_evaluation(str(evaluation.id), force=True)
+        evaluation.refresh_from_db()
 
         base_state = compute_user_evaluation_base_state(request.user)
         return Response(

@@ -1,7 +1,7 @@
 from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework import status
@@ -44,6 +44,8 @@ class CSRFView(APIView):
 
 class RegisterView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "register"
 
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
@@ -53,6 +55,11 @@ class RegisterView(APIView):
             with transaction.atomic():
                 user = serializer.save()
                 issue_otp(user, EmailOTP.PURPOSE_EMAIL_VERIFICATION)
+        except IntegrityError:
+            return Response(
+                {"email": ["A user with this email already exists."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         except OTPEmailDeliveryError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
@@ -67,6 +74,8 @@ class RegisterView(APIView):
 
 class VerifyEmailView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "otp_verify"
 
     def post(self, request):
         serializer = VerifyEmailSerializer(data=request.data)
@@ -95,6 +104,8 @@ class VerifyEmailView(APIView):
 
 class ResendVerificationView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "otp_request"
 
     def post(self, request):
         serializer = EmailSerializer(data=request.data)
@@ -145,6 +156,8 @@ class LogoutView(APIView):
 
 class PasswordResetRequestView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "otp_request"
 
     def post(self, request):
         serializer = EmailSerializer(data=request.data)
@@ -163,6 +176,8 @@ class PasswordResetRequestView(APIView):
 
 class PasswordResetConfirmView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "otp_verify"
 
     def post(self, request):
         serializer = PasswordResetConfirmSerializer(data=request.data)
@@ -173,16 +188,17 @@ class PasswordResetConfirmView(APIView):
         new_password = serializer.validated_data["new_password"]
 
         user = User.objects.filter(email=email, is_active=True).first()
+        # Validate password consistently regardless of account existence to prevent enumeration.
+        try:
+            validate_password(new_password, user=user or User(email=email))
+        except DjangoValidationError as exc:
+            return Response({"new_password": list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
         if user is None:
             return Response(
                 {"detail": "Invalid or expired verification code."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-
-        try:
-            validate_password(new_password, user=user)
-        except DjangoValidationError as exc:
-            return Response({"new_password": list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
         def update_password():
             user.set_password(new_password)

@@ -1,8 +1,11 @@
 from datetime import date
 
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
+
+User = get_user_model()
 
 from apps.candidates.models import (
     CandidateProfile,
@@ -39,8 +42,8 @@ def detect_profile_conflicts(reviewed_data: dict, user) -> list[dict]:
         ("summary", profile.summary, reviewed_data.get("summary", "")),
     ]
     for field_name, profile_val, resume_val in comparisons:
-        p_clean = (profile_val or "").strip()
-        r_clean = (resume_val or "").strip()
+        p_clean = str(profile_val or "").strip()
+        r_clean = str(resume_val or "").strip()
         if p_clean and r_clean and p_clean.lower() != r_clean.lower():
             conflicts.append(
                 {
@@ -51,8 +54,8 @@ def detect_profile_conflicts(reviewed_data: dict, user) -> list[dict]:
                 }
             )
 
-    p_phone = (profile.phone or "").strip()
-    r_phone = (personal.get("phone") or "").strip()
+    p_phone = str(profile.phone or "").strip()
+    r_phone = str(personal.get("phone") or "").strip()
     if p_phone and r_phone and _digits(p_phone) != _digits(r_phone):
         conflicts.append(
             {
@@ -89,16 +92,17 @@ def confirm_resume_to_profile(
     personal = data.get("personal") or {}
 
     personal_values = {
-        "full_name": (personal.get("full_name") or "").strip(),
-        "phone": (personal.get("phone") or "").strip(),
-        "contact_email": (personal.get("contact_email") or "").strip(),
-        "city": (personal.get("location") or "").strip(),
-        "linkedin_url": (personal.get("linkedin_url") or "").strip(),
-        "github_url": (personal.get("github_url") or "").strip(),
-        "summary": (data.get("summary") or "").strip(),
+        "full_name": str(personal.get("full_name") or "").strip(),
+        "phone": str(personal.get("phone") or "").strip(),
+        "contact_email": str(personal.get("contact_email") or "").strip(),
+        "city": str(personal.get("location") or "").strip(),
+        "linkedin_url": str(personal.get("linkedin_url") or "").strip(),
+        "github_url": str(personal.get("github_url") or "").strip(),
+        "summary": str(data.get("summary") or "").strip(),
     }
 
     with transaction.atomic():
+        User.objects.select_for_update().get(pk=user.pk)
         profile = CandidateProfile.objects.filter(user=user).first()
         created_profile = False
         updated_fields: list[str] = []

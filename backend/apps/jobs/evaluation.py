@@ -4,6 +4,7 @@ import json
 import logging
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.db.models.signals import post_delete, post_save
@@ -235,6 +236,8 @@ def _run_optional_semantic_ai(
                 }
             ],
         )
+    except SoftTimeLimitExceeded:
+        raise
     except Exception:
         logger.warning("Unexpected AI provider failure during evaluation user_id=%s; falling back cleanly.", user.id)
         return (

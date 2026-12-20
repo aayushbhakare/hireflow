@@ -127,6 +127,7 @@ def prepare_prompt(template: PromptTemplate, inputs: dict[str, Any]) -> tuple[st
             category="invalid_input",
         )
 
+    replacements: dict[str, str] = {}
     for key in set(placeholders):
         raw_val = "" if inputs[key] is None else str(inputs[key])
         cleaned = _sanitize_control_chars(raw_val).strip()
@@ -135,10 +136,17 @@ def prepare_prompt(template: PromptTemplate, inputs: dict[str, Any]) -> tuple[st
                 f"Input '{key}' exceeds maximum length of {template.max_input_chars} characters.",
                 category="input_too_large",
             )
-        # Escape XML-like delimiter closing tags so untrusted text cannot break out of data bounds.
-        escaped = cleaned.replace("</untrusted_input>", "<\\/untrusted_input>")
-        wrapped = f"<untrusted_input name=\"{key}\">\n{escaped}\n</untrusted_input>"
-        rendered = rendered.replace(f"{{{{{key}}}}}", wrapped)
+        # Escape XML-like delimiter tags case-insensitively so untrusted text cannot forge data bounds.
+        escaped = re.sub(
+            r"<\s*(/?)\s*untrusted_input\b",
+            r"<\\\1untrusted_input",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        replacements[key] = f"<untrusted_input name=\"{key}\">\n{escaped}\n</untrusted_input>"
+
+    # Single-pass substitution prevents literal {{other_key}} in one value from expanding subsequent variables.
+    rendered = re.sub(r"\{\{([a-zA-Z0-9_]+)\}\}", lambda match: replacements[match.group(1)], rendered)
 
     system_text = (
         f"{template.system_instruction.strip()}\n"

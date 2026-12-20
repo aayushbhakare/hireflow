@@ -3,6 +3,7 @@ from typing import Any
 from rest_framework import serializers
 
 from apps.resumes.models import Resume
+from config.security import reject_forbidden_keys
 
 from .execution_auth import (
     compute_execution_payload_hash,
@@ -35,14 +36,10 @@ FORBIDDEN_INPUT_FIELDS = {
 
 
 def reject_secret_payload(raw_data: Any) -> None:
-    if isinstance(raw_data, dict):
-        for key, value in raw_data.items():
-            if str(key).lower() in FORBIDDEN_INPUT_FIELDS:
-                raise serializers.ValidationError(f"Secret field '{key}' is not permitted here.")
-            reject_secret_payload(value)
-    elif isinstance(raw_data, list):
-        for item in raw_data:
-            reject_secret_payload(item)
+    def _raise_validation(key):
+        return serializers.ValidationError(f"Secret field '{key}' is not permitted here.")
+
+    reject_forbidden_keys(raw_data, keys=FORBIDDEN_INPUT_FIELDS, error_factory=_raise_validation)
 
 
 class ResumeRecommendationRequestSerializer(serializers.Serializer):
@@ -504,24 +501,29 @@ class ApplicationPreparationDetailSerializer(serializers.ModelSerializer):
         ]
 
     def _stale_reasons(self, obj: ApplicationPreparation) -> list[str]:
+        cached = getattr(obj, "_cached_stale_reasons", None)
+        if cached is not None:
+            return cached
         if obj.status in {ApplicationPreparation.STATUS_NOT_STARTED, ApplicationPreparation.STATUS_PROCESSING}:
-            return []
-        if obj.status == ApplicationPreparation.STATUS_STALE:
-            return ["Upstream profile, resume, evaluation, or portal state changed."]
-        current = compute_preparation_input_state(obj.user, obj.canonical_job)
-        reasons = []
-        if obj.profile_hash and obj.profile_hash != current["profile_hash"]:
-            reasons.append("Candidate profile changed.")
-        if obj.preferences_hash and obj.preferences_hash != current["preferences_hash"]:
-            reasons.append("Job preferences changed.")
-        if obj.resumes_hash and obj.resumes_hash != current["resumes_hash"]:
-            reasons.append("Resume library changed.")
-        if obj.job_content_hash and obj.job_content_hash != current["job_content_hash"]:
-            reasons.append("Job description or analysis changed.")
-        if obj.evaluation_hash and obj.evaluation_hash != current["evaluation_hash"]:
-            reasons.append("Job evaluation updated.")
-        if obj.portal_state_hash and obj.portal_state_hash != current["portal_state_hash"]:
-            reasons.append("Portal connection or portal resume state updated.")
+            reasons = []
+        elif obj.status == ApplicationPreparation.STATUS_STALE:
+            reasons = ["Upstream profile, resume, evaluation, or portal state changed."]
+        else:
+            current = compute_preparation_input_state(obj.user, obj.canonical_job)
+            reasons = []
+            if obj.profile_hash and obj.profile_hash != current["profile_hash"]:
+                reasons.append("Candidate profile changed.")
+            if obj.preferences_hash and obj.preferences_hash != current["preferences_hash"]:
+                reasons.append("Job preferences changed.")
+            if obj.resumes_hash and obj.resumes_hash != current["resumes_hash"]:
+                reasons.append("Resume library changed.")
+            if obj.job_content_hash and obj.job_content_hash != current["job_content_hash"]:
+                reasons.append("Job description or analysis changed.")
+            if obj.evaluation_hash and obj.evaluation_hash != current["evaluation_hash"]:
+                reasons.append("Job evaluation updated.")
+            if obj.portal_state_hash and obj.portal_state_hash != current["portal_state_hash"]:
+                reasons.append("Portal connection or portal resume state updated.")
+        obj._cached_stale_reasons = reasons
         return reasons
 
     def get_stale_reasons(self, obj: ApplicationPreparation) -> list[str]:

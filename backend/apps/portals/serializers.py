@@ -1,6 +1,6 @@
-import urllib.parse
-
 from rest_framework import serializers
+
+from config.security import UnsafeURLError, validate_public_https_url_syntax
 
 from .catalog import PORTAL_MAP
 from .models import PortalConnection
@@ -98,10 +98,10 @@ class PortalConnectionWriteSerializer(serializers.ModelSerializer):
         cleaned = value.strip()
         if not cleaned:
             return ""
-        parsed = urllib.parse.urlparse(cleaned)
-        if parsed.scheme != "https" or not parsed.netloc:
-            raise serializers.ValidationError("Portal URL must use https://.")
-        return cleaned
+        try:
+            return validate_public_https_url_syntax(cleaned)[0]
+        except UnsafeURLError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
 
     def validate_preferred_resume(self, resume):
         if resume is None:

@@ -21,7 +21,6 @@ from .execution import (
     recover_execution_abort,
     resolve_uncertain_execution,
     run_application_execution,
-    skip_application_execution,
     start_application_execution,
 )
 from .execution_auth import (
@@ -41,7 +40,7 @@ from .execution_connectors import (
 )
 from .execution_mapping import build_execution_form_bundle, interpret_unfamiliar_labels
 from .evaluation import request_job_evaluation, run_job_evaluation
-from .models import ApplicationAnswer, ApplicationExecution, ApplicationPreparation, CanonicalJob, JobEvaluation, TailoredResume
+from .models import ApplicationExecution, ApplicationPreparation, CanonicalJob, JobEvaluation, TailoredResume
 from .preparation import request_application_preparation, run_application_preparation
 from .resume_tailoring import approve_tailored_resume, run_resume_tailoring, update_tailored_resume_proposal
 from .submission_verifier import extract_confirmation_reference, sanitize_evidence_text, verify_submission_outcome
@@ -894,22 +893,47 @@ class Phase10HardeningRegressionTests(APITestCase):
             with open(stage_path, "w", encoding="utf-8") as fh:
                 fh.write('{"stage": "filling_form", "submit_clicked": false}')
 
-            class _FakeProc:
+            class _FakeCrashProc:
+                pid = 99999
                 returncode = -9
-                stdout = ""
+
+                def communicate(self, input=None, timeout=None):
+                    return "", ""
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return self.returncode
 
             with patch("apps.jobs.execution_connectors.Path.is_file", return_value=True), \
-                 patch("apps.jobs.execution_connectors.subprocess.run", return_value=_FakeProc()):
+                 patch("apps.jobs.execution_connectors.subprocess.Popen", return_value=_FakeCrashProc()), \
+                 patch("apps.jobs.execution_connectors.os.killpg"):
                 pre_res = run_browser_worker_subprocess({"mode": "submit", "stage_file": stage_path})
             self.assertFalse(pre_res["submit_clicked"])
             self.assertEqual(pre_res["error_category"], "browser_crash")
 
             # After submit_initiated recorded in stage file, subprocess timeout/crash MUST mark submit_clicked=True!
+            class _FakeTimeoutProc:
+                pid = 99999
+                returncode = -9
+
+                def communicate(self, input=None, timeout=None):
+                    raise __import__("subprocess").TimeoutExpired("cmd", timeout or 65)
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return -9
+
             with open(stage_path, "w", encoding="utf-8") as fh:
                 fh.write('{"stage": "submit_initiated", "submit_clicked": true, "final_url": "https://boards.greenhouse.io/acme/jobs/1"}')
             with patch("apps.jobs.execution_connectors.Path.is_file", return_value=True), \
-                 patch("apps.jobs.execution_connectors.subprocess.run", side_effect=__import__("subprocess").TimeoutExpired("cmd", 65)):
+                 patch("apps.jobs.execution_connectors.subprocess.Popen", return_value=_FakeTimeoutProc()), \
+                 patch("apps.jobs.execution_connectors.os.killpg") as mock_killpg:
                 post_res = run_browser_worker_subprocess({"mode": "submit", "stage_file": stage_path})
+            mock_killpg.assert_called_once()
             self.assertTrue(post_res["submit_clicked"])
             self.assertEqual(post_res["execution_stage"], "post_submit")
             self.assertEqual(post_res["error_category"], "timeout")

@@ -1,5 +1,8 @@
+import uuid
+
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -50,7 +53,7 @@ class PortalResumeStateSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_portal_label(self, obj: PortalResumeState) -> str:
-        return PORTAL_MAP.get(obj.connection.portal, {}).get("label", obj.connection.portal.title())
+        return PORTAL_MAP.get(obj.connection.portal, {}).get("name", obj.connection.portal.title())
 
     def get_matched_library_resume_title(self, obj: PortalResumeState) -> str | None:
         return obj.matched_library_resume.title if obj.matched_library_resume else None
@@ -117,7 +120,11 @@ class PortalResumeStateView(APIView):
         recommended_resume = None
         recommended_resume_id = request.query_params.get("recommended_resume_id")
         if recommended_resume_id:
-            recommended_resume = get_object_or_404(Resume, pk=recommended_resume_id, user=request.user)
+            try:
+                parsed_id = uuid.UUID(str(recommended_resume_id).strip())
+            except ValueError as exc:
+                raise ValidationError({"recommended_resume_id": "Invalid resume UUID."}) from exc
+            recommended_resume = get_object_or_404(Resume, pk=parsed_id, user=request.user)
 
         comparison = compare_portal_resume_with_recommendation(connection, recommended_resume)
         payload = PortalResumeStateSerializer(state).data

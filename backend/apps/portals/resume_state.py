@@ -36,7 +36,7 @@ def provenance_label_for_state(source_method: str) -> str:
 def inspect_portal_resume_state(connection: PortalConnection) -> PortalResumeState:
     """Return an honest state record for the resume active on a connected portal."""
     meta = PORTAL_MAP.get(connection.portal, {})
-    portal_label = meta.get("label", connection.portal.title())
+    portal_label = meta.get("name", connection.portal.title())
     now = timezone.now()
 
     state, _ = PortalResumeState.objects.get_or_create(connection=connection)
@@ -113,7 +113,7 @@ def confirm_portal_resume_state(
         state.detected_resume_version = ""
         state.source_method = PortalResumeState.SOURCE_NOT_SUPPORTED
         state.comparison_notes = notes or _default_unsupported_notes(
-            PORTAL_MAP.get(connection.portal, {}).get("label", connection.portal.title())
+            PORTAL_MAP.get(connection.portal, {}).get("name", connection.portal.title())
         )
         state.status = PortalResumeState.STATUS_UNKNOWN
         state.last_inspected_at = now
@@ -137,7 +137,7 @@ def confirm_portal_resume_state(
         state.detected_resume_name = ""
         state.detected_resume_version = ""
         state.comparison_notes = (notes or "").strip() or _default_unsupported_notes(
-            PORTAL_MAP.get(connection.portal, {}).get("label", connection.portal.title())
+            PORTAL_MAP.get(connection.portal, {}).get("name", connection.portal.title())
         )
         state.user_confirmed = False
         state.user_confirmed_at = None
@@ -188,7 +188,7 @@ def compare_portal_resume_with_recommendation(
         label = PORTAL_MAP.get(
             connection.portal if connection else "company_portal",
             {},
-        ).get("label", "Company Career Portal")
+        ).get("name", "Company Career Portal")
         return {
             "portal_connection_id": str(connection.id) if connection else None,
             "portal": connection.portal if connection else "company_portal",
@@ -251,9 +251,10 @@ def compare_portal_resume_with_recommendation(
         }
 
     meta = PORTAL_MAP.get(connection.portal, {})
-    label = meta.get("label", connection.portal.title())
+    label = meta.get("name", connection.portal.title())
     state = inspect_portal_resume_state(connection)
     matched_title = state.matched_library_resume.title if state.matched_library_resume else None
+    per_app = bool((meta.get("capabilities") or {}).get("per_application_resume_selection", False))
 
     base: dict[str, Any] = {
         "portal_connection_id": str(connection.id),
@@ -263,8 +264,8 @@ def compare_portal_resume_with_recommendation(
         "portal_resume_state": state.status,
         "source_method": state.source_method,
         "provenance_label": provenance_label_for_state(state.source_method),
-        "uses_portal_profile_default": not meta.get("per_application_resume_selection", False),
-        "per_application_upload_supported": bool(meta.get("per_application_resume_selection", False)),
+        "uses_portal_profile_default": not per_app,
+        "per_application_upload_supported": per_app,
         "resume_handling_mode": connection.resume_handling_mode,
         "portal_preferred_resume_id": str(connection.preferred_resume_id) if connection.preferred_resume_id else None,
         "detected_resume_name": state.detected_resume_name,

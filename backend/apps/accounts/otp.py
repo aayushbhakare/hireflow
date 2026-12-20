@@ -120,25 +120,24 @@ def verify_otp(
             .first()
         )
         now = timezone.now()
+        invalid_msg = "Invalid or expired verification code."
         if otp is None:
-            error_message = "Invalid or expired verification code."
+            error_message = invalid_msg
         elif otp.expires_at <= now:
             otp.consumed_at = now
             otp.save(update_fields=["consumed_at"])
-            error_message = "Verification code has expired."
+            error_message = invalid_msg
         elif otp.attempts >= otp.max_attempts:
             otp.consumed_at = now
             otp.save(update_fields=["consumed_at"])
-            error_message = "Maximum verification attempts exceeded. Please request a new code."
+            error_message = invalid_msg
         elif not otp.matches(normalized_code):
             otp.attempts += 1
             update_fields = ["attempts"]
             if otp.attempts >= otp.max_attempts:
                 otp.consumed_at = now
                 update_fields.append("consumed_at")
-                error_message = "Maximum verification attempts exceeded. Please request a new code."
-            else:
-                error_message = "Invalid verification code."
+            error_message = invalid_msg
             otp.save(update_fields=update_fields)
         else:
             otp.consumed_at = now

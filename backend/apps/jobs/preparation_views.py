@@ -9,6 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.ai.types import AIServiceError, safe_ai_error_message
 from apps.preferences.models import JobPreference
 from apps.resumes.models import Resume
 from apps.resumes.storage import ResumeStorageError, get_resume_storage
@@ -394,6 +395,43 @@ class ApplicationPreparationDetailPatchView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
+        new_question_spec = None
+        if "new_question" in data:
+            nq = data["new_question"]
+            prep_snapshot = get_object_or_404(
+                ApplicationPreparation.objects.select_related("canonical_job", "evaluation"),
+                pk=preparation_id,
+                user=request.user,
+            )
+            q_text = nq["question_text"].strip()
+            q_cat = nq.get("question_category", "general")
+            is_sens = is_sensitive_question_text(q_text)
+            q_key = f"custom_{uuid.uuid4().hex[:8]}"
+            cand = build_candidate_evidence_snapshot(request.user)
+            job_snap = build_job_evidence_snapshot(prep_snapshot.canonical_job)
+            pref = JobPreference.objects.filter(user=request.user).first()
+            try:
+                ai_payload = generate_answer_payload(
+                    user=request.user,
+                    question_key=q_key,
+                    question_text=q_text,
+                    question_category="sensitive_legal" if is_sens else q_cat,
+                    is_sensitive=is_sens,
+                    cand=cand,
+                    job_snap=job_snap,
+                    evaluation=prep_snapshot.evaluation,
+                    pref=pref,
+                    use_ai=bool(nq.get("use_ai", False)),
+                )
+            except AIServiceError as exc:
+                return Response({"detail": safe_ai_error_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            new_question_spec = {
+                "question_key": q_key,
+                "question_text": q_text,
+                "question_category": "sensitive_legal" if is_sens else q_cat,
+                "payload": ai_payload,
+            }
+
         with transaction.atomic():
             prep = get_object_or_404(
                 ApplicationPreparation.objects.select_for_update(of=("self",)).select_related(
@@ -528,46 +566,27 @@ class ApplicationPreparationDetailPatchView(APIView):
                 except ValueError as exc:
                     return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-            if "new_question" in data:
-                nq = data["new_question"]
-                q_text = nq["question_text"].strip()
-                q_cat = nq.get("question_category", "general")
-                is_sens = is_sensitive_question_text(q_text)
-                q_key = f"custom_{uuid.uuid4().hex[:8]}"
-                cand = build_candidate_evidence_snapshot(request.user)
-                job_snap = build_job_evidence_snapshot(prep.canonical_job)
-                pref = JobPreference.objects.filter(user=request.user).first()
-                payload = generate_answer_payload(
-                    user=request.user,
-                    question_key=q_key,
-                    question_text=q_text,
-                    question_category="sensitive_legal" if is_sens else q_cat,
-                    is_sensitive=is_sens,
-                    cand=cand,
-                    job_snap=job_snap,
-                    evaluation=prep.evaluation,
-                    pref=pref,
-                    use_ai=bool(nq.get("use_ai", False)),
-                )
+            if new_question_spec is not None:
+                nq_payload = new_question_spec["payload"]
                 ApplicationAnswer.objects.create(
                     preparation=prep,
                     user=request.user,
                     canonical_job=prep.canonical_job,
-                    question_key=q_key,
-                    question_text=q_text,
-                    question_category="sensitive_legal" if is_sens else q_cat,
-                    draft_answer=payload["draft_answer"],
-                    supporting_evidence=payload["supporting_evidence"],
-                    source_fields=payload["source_fields"],
-                    status=payload["status"],
-                    is_sensitive=payload["is_sensitive"],
-                    requires_user_approval=payload["requires_user_approval"],
-                    clarification_prompt=payload["clarification_prompt"],
-                    ai_used=payload["ai_used"],
-                    prompt_version=payload["prompt_version"],
-                    ai_provider=payload["ai_provider"],
-                    ai_model=payload["ai_model"],
-                    evidence_warnings=payload["evidence_warnings"],
+                    question_key=new_question_spec["question_key"],
+                    question_text=new_question_spec["question_text"],
+                    question_category=new_question_spec["question_category"],
+                    draft_answer=nq_payload["draft_answer"],
+                    supporting_evidence=nq_payload["supporting_evidence"],
+                    source_fields=nq_payload["source_fields"],
+                    status=nq_payload["status"],
+                    is_sensitive=nq_payload["is_sensitive"],
+                    requires_user_approval=nq_payload["requires_user_approval"],
+                    clarification_prompt=nq_payload["clarification_prompt"],
+                    ai_used=nq_payload["ai_used"],
+                    prompt_version=nq_payload["prompt_version"],
+                    ai_provider=nq_payload["ai_provider"],
+                    ai_model=nq_payload["ai_model"],
+                    evidence_warnings=nq_payload["evidence_warnings"],
                     display_order=ApplicationAnswer.objects.filter(preparation=prep).count() + 1,
                 )
 
@@ -712,6 +731,7 @@ class ApplicationExecutionStartView(APIView):
         except ExecutionPreconditionError as exc:
             return _execution_error_response(exc)
         enqueue_application_execution(str(ex.id))
+        ex.refresh_from_db()
         return Response(build_execution_preview_payload(prep, ex), status=status.HTTP_202_ACCEPTED)
 
 

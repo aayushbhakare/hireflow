@@ -4,8 +4,44 @@ import json
 import os
 import re
 from typing import Any
+import urllib.parse
 
 MAX_FORM_STEPS = 5
+
+
+def _allowed_target_domains(payload: dict[str, Any]) -> list[str]:
+    allowed = [
+        str(d).strip().lstrip(".").lower()
+        for d in (payload.get("allowed_target_domains") or [])
+        if str(d).strip()
+    ]
+    target_url = str(payload.get("target_url") or "").strip()
+    if target_url:
+        host = (urllib.parse.urlsplit(target_url).hostname or "").strip().lower()
+        if host and host not in allowed:
+            allowed.append(host)
+    connector = str(payload.get("connector") or "").strip().lower()
+    if connector == "greenhouse" and "greenhouse.io" not in allowed:
+        allowed.append("greenhouse.io")
+    elif connector == "lever" and "lever.co" not in allowed:
+        allowed.append("lever.co")
+    return allowed
+
+
+def _is_allowed_page_url(page_url: str, payload: dict[str, Any]) -> bool:
+    url_str = str(page_url or "").strip()
+    if not url_str or url_str == "about:blank":
+        return True
+    parsed = urllib.parse.urlsplit(url_str)
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").strip().lstrip(".").lower()
+    if not host:
+        return False
+    allowed = _allowed_target_domains(payload)
+    if not allowed:
+        return True
+    return any(host == dom or host.endswith(f".{dom}") for dom in allowed)
 
 
 def record_stage(payload: dict[str, Any], stage: str, *, submit_clicked: bool = False, final_url: str = "") -> None:
@@ -263,14 +299,18 @@ def _match_prepared_value(
                 (s_key == "visa_sponsorship" and ("sponsor" in norm or "visa" in norm))
                 or (s_key == "work_authorization" and ("authoriz" in norm or "right to work" in norm or "citizenship" in norm))
                 or (s_key == "background_check_consent" and ("background" in norm or "criminal" in norm or "drug" in norm))
-                or (s_key == "legal_attestation" and ("attest" in norm or "certify" in norm or "legal" in norm))
+                or (
+                    s_key == "legal_attestation"
+                    and ("attest" in norm or "certify" in norm or "legal" in norm)
+                    and not any(tok in norm for tok in ("authoriz", "visa", "sponsor", "background", "criminal"))
+                )
             ):
                 return str(spec["value"]), True
 
         for ans in answers:
             if ans.get("is_sensitive") and ans.get("is_approved") and ans.get("answer"):
                 q_norm = _norm(str(ans.get("question_text") or ""))
-                if q_norm and (q_norm in norm or norm in q_norm):
+                if q_norm and (q_norm == norm or (len(norm) >= 6 and norm in q_norm) or (len(q_norm) >= 6 and q_norm in norm)):
                     return str(ans["answer"]), True
         return "", False
 
@@ -297,7 +337,7 @@ def _match_prepared_value(
         q_norm = _norm(str(ans.get("question_text") or ""))
         if not q_norm:
             continue
-        if q_norm in norm or norm in q_norm:
+        if q_norm == norm or (len(norm) >= 6 and norm in q_norm) or (len(q_norm) >= 6 and q_norm in norm):
             return str(ans["answer"]), True
         q_words = {w for w in q_norm.split() if len(w) >= 3}
         if ctrl_words and q_words and len(ctrl_words & q_words) >= max(2, min(len(q_words), 3)):
@@ -466,6 +506,18 @@ def execute_connector_flow(
         }
 
     for _step in range(MAX_FORM_STEPS):
+        if not _is_allowed_page_url(page.url, payload):
+            record_stage(payload, "pre_submit_stopped", submit_clicked=False, final_url=page.url)
+            return {
+                "connector": connector_key,
+                "execution_stage": "pre_submit",
+                "submit_clicked": False,
+                "error_category": "destination_mismatch",
+                "error_message": "Browser page moved to an unverified destination domain prior to submission.",
+                "initial_url": initial_url,
+                "final_url": page.url,
+                "http_status": response_status,
+            }
         record_stage(payload, "filling_form", submit_clicked=False, final_url=page.url)
         gate = detect_security_gates(page)
         if gate:

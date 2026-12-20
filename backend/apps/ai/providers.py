@@ -16,6 +16,13 @@ from .types import (
 )
 
 
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def _post_json(provider_name: str, url: str, payload: dict, headers: dict[str, str], timeout: int) -> dict:
     parsed_url = urllib.parse.urlparse(url)
     if parsed_url.scheme != "https" or not parsed_url.netloc:
@@ -25,7 +32,14 @@ def _post_json(provider_name: str, url: str, payload: dict, headers: dict[str, s
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
-            raw_body = response.read().decode("utf-8")
+            try:
+                raw_body = response.read().decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise AIValidationError(
+                    f"{provider_name} returned non-UTF-8 response body.",
+                    category="invalid_provider_payload",
+                    provider=provider_name,
+                ) from exc
     except urllib.error.HTTPError as exc:
         if exc.code in {401, 403}:
             raise AIPermanentError(
@@ -179,16 +193,20 @@ class GeminiProvider(BaseAIProvider):
                 provider=self.name,
             )
 
-        parts = ((first.get("content") or {}).get("parts")) or []
+        content_obj = first.get("content")
+        parts = content_obj.get("parts") or [] if isinstance(content_obj, dict) else []
+        if not isinstance(parts, list):
+            parts = []
         text_chunks = [p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
         raw_text = "".join(text_chunks).strip()
         if not raw_text:
             raise AIValidationError("Gemini candidate contained no text output.", category="empty_response", provider=self.name)
 
-        usage = body.get("usageMetadata") or {}
-        prompt_tokens = int(usage.get("promptTokenCount") or 0)
-        output_tokens = int(usage.get("candidatesTokenCount") or 0)
-        total_tokens = int(usage.get("totalTokenCount") or (prompt_tokens + output_tokens))
+        raw_usage = body.get("usageMetadata")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        prompt_tokens = _safe_int(usage.get("promptTokenCount"))
+        output_tokens = _safe_int(usage.get("candidatesTokenCount"))
+        total_tokens = _safe_int(usage.get("totalTokenCount"), prompt_tokens + output_tokens)
 
         return AIProviderResult(
             provider=self.name,
@@ -243,14 +261,15 @@ class GroqProvider(BaseAIProvider):
 
         first = choices[0] if isinstance(choices[0], dict) else {}
         message = first.get("message") or {}
-        raw_text = (message.get("content") or "").strip() if isinstance(message, dict) else ""
+        raw_content = message.get("content") if isinstance(message, dict) else ""
+        raw_text = raw_content.strip() if isinstance(raw_content, str) else ""
         if not raw_text:
             raise AIValidationError("Groq choice contained no text output.", category="empty_response", provider=self.name)
 
-        usage = body.get("usage") or {}
-        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-        output_tokens = int(usage.get("completion_tokens") or 0)
-        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + output_tokens))
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        prompt_tokens = _safe_int(usage.get("prompt_tokens"))
+        output_tokens = _safe_int(usage.get("completion_tokens"))
+        total_tokens = _safe_int(usage.get("total_tokens"), prompt_tokens + output_tokens)
 
         return AIProviderResult(
             provider=self.name,

@@ -147,7 +147,7 @@ def compute_preparation_input_state(user, job: CanonicalJob) -> dict[str, str]:
     }
 
 
-def compute_preparation_readiness(preparation: ApplicationPreparation) -> ApplicationPreparation:
+def compute_preparation_readiness(preparation: ApplicationPreparation, *, persist: bool = True) -> ApplicationPreparation:
     """Evaluate all 7 Phase 9 readiness rules strictly and update preparation status & checklist."""
     job = preparation.canonical_job
     evaluation = preparation.evaluation
@@ -375,8 +375,10 @@ def compute_preparation_readiness(preparation: ApplicationPreparation) -> Applic
     preparation.readiness_checklist = checklist
     preparation.status = status_val
     preparation.error_message = ""
-    preparation.prepared_at = timezone.now()
-    preparation.save()
+    preparation.prepared_at = preparation.prepared_at or timezone.now()
+    if persist:
+        preparation.prepared_at = timezone.now()
+        preparation.save()
     return preparation
 
 

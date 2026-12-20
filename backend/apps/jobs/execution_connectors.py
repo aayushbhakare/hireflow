@@ -1,11 +1,14 @@
 from dataclasses import dataclass
 import json
 import logging
+import os
 from pathlib import Path
+import signal
 import subprocess
 from typing import Any, Callable
 import urllib.parse
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.utils import timezone
 
@@ -53,6 +56,20 @@ def _read_stage_outcome(payload: dict[str, Any], *, default_when_untracked: bool
     return clicked, str(data.get("final_url") or "")[:500]
 
 
+def _terminate_worker_process(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def run_browser_worker_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute the isolated Playwright worker process cleanly via stdin/stdout JSON."""
     worker_python = getattr(settings, "BROWSER_WORKER_PYTHON", "")
@@ -65,24 +82,21 @@ def run_browser_worker_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
             "error_message": "Playwright browser worker runtime is not available on this host.",
         }
 
+    worker_env = dict(os.environ)
+    stage_path = str(payload.get("stage_file") or "").strip()
+    if stage_path:
+        worker_env["TMPDIR"] = str(Path(stage_path).parent)
+
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [str(worker_python), str(runner_path)],
-            input=json.dumps(payload),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            capture_output=True,
-            timeout=DEFAULT_BROWSER_WORKER_TIMEOUT_SECONDS,
-            check=False,
+            start_new_session=True,
+            env=worker_env,
         )
-    except subprocess.TimeoutExpired:
-        clicked, final_url = _read_stage_outcome(payload, default_when_untracked=(payload.get("mode") == "submit"))
-        return {
-            "submit_clicked": clicked,
-            "execution_stage": "post_submit" if clicked else "pre_submit",
-            "final_url": final_url,
-            "error_category": "timeout",
-            "error_message": "Browser worker subprocess exceeded maximum execution timeout.",
-        }
     except OSError:
         return {
             "submit_clicked": False,
@@ -91,7 +105,26 @@ def run_browser_worker_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
             "error_message": "Failed to launch isolated browser worker process.",
         }
 
-    raw_out = (proc.stdout or "").strip().splitlines()
+    try:
+        stdout, _ = proc.communicate(input=json.dumps(payload), timeout=DEFAULT_BROWSER_WORKER_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        _terminate_worker_process(proc)
+        clicked, final_url = _read_stage_outcome(payload, default_when_untracked=(payload.get("mode") == "submit"))
+        return {
+            "submit_clicked": clicked,
+            "execution_stage": "post_submit" if clicked else "pre_submit",
+            "final_url": final_url,
+            "error_category": "timeout",
+            "error_message": "Browser worker subprocess exceeded maximum execution timeout.",
+        }
+    except SoftTimeLimitExceeded:
+        _terminate_worker_process(proc)
+        raise
+    except Exception:
+        _terminate_worker_process(proc)
+        raise
+
+    raw_out = (stdout or "").strip().splitlines()
     last_line = raw_out[-1] if raw_out else ""
     try:
         parsed = json.loads(last_line)
@@ -127,27 +160,46 @@ def resolve_submission_connection(user, job: CanonicalJob) -> PortalConnection |
     return None
 
 
-def _extract_destination_cookies(connection: PortalConnection | None, target_url: str) -> tuple[list[dict], list[str], str]:
-    """Return (cookies, allowed_domains, session_error_code) cleanly without exposing cookie values."""
+def check_portal_connection_health(
+    connection: PortalConnection | None,
+    *,
+    expire_reason: str = "Portal session expired before execution. Reconnect required.",
+) -> tuple[dict | None, str, str]:
+    """Decrypt and check destination PortalConnection status without exposing secrets.
+
+    Returns (decrypted_payload, error_code, error_message).
+    """
     if connection is None:
-        return [], [], ""
+        return None, "", ""
     if connection.status == PortalConnection.STATUS_EXPIRED:
-        return [], [], "session_expired"
+        return None, "session_expired", f"{connection.portal.title()} session has expired. Reconnect before submitting."
+    if connection.status == PortalConnection.STATUS_ERROR:
+        return None, "session_expired", connection.status_message or f"{connection.portal.title()} connection requires attention."
     if not connection.encrypted_session_data:
-        return [], [], ""
+        return None, "", ""
     try:
         payload = decrypt_session_payload(connection.encrypted_session_data)
     except PortalSessionSecurityError:
-        return [], [], "session_expired"
+        return None, "session_expired", "Stored portal session could not be verified. Reconnect portal."
 
     if _session_expired(payload, connection.session_expires_at, timezone.now()):
         PortalConnection.objects.filter(pk=connection.pk).update(
             status=PortalConnection.STATUS_EXPIRED,
             last_verified_at=None,
-            status_message="Portal session expired before execution. Reconnect required.",
+            status_message=expire_reason,
             updated_at=timezone.now(),
         )
-        return [], [], "session_expired"
+        return None, "session_expired", f"{connection.portal.title()} session has expired. Reconnect before submitting."
+    return payload, "", ""
+
+
+def _extract_destination_cookies(connection: PortalConnection | None, target_url: str) -> tuple[list[dict], list[str], str]:
+    """Return (cookies, allowed_domains, session_error_code) cleanly without exposing cookie values."""
+    payload, err_code, _ = check_portal_connection_health(connection)
+    if err_code:
+        return [], [], err_code
+    if payload is None or connection is None:
+        return [], [], ""
 
     meta = PORTAL_MAP.get(connection.portal, {})
     allowed = list(meta.get("allowed_domains") or ())
@@ -197,7 +249,7 @@ class BaseApplicationConnector:
     ) -> dict[str, Any]:
         target_url = (job.application_url or job.canonical_url or "").strip()
         try:
-            resolved = self.detect_destination(job, follow_redirects=(mode == "submit" and runner is None))
+            resolved = self.detect_destination(job, follow_redirects=(runner is None))
             target_url = resolved.get("application_url") or target_url
         except UnsafeURLError as exc:
             return {"submit_clicked": False, "execution_stage": "pre_submit", "error_category": "destination_mismatch", "error_message": str(exc)}
@@ -225,10 +277,18 @@ class BaseApplicationConnector:
                 "final_url": target_url,
             }
 
+        target_host = (urllib.parse.urlsplit(target_url).hostname or "").strip().lower()
+        allowed_target_domains = [target_host] if target_host else []
+        if self.capabilities.key == "greenhouse" and "greenhouse.io" not in allowed_target_domains:
+            allowed_target_domains.append("greenhouse.io")
+        elif self.capabilities.key == "lever" and "lever.co" not in allowed_target_domains:
+            allowed_target_domains.append("lever.co")
+
         worker_payload = {
             "mode": mode,
             "connector": self.capabilities.key,
             "target_url": target_url,
+            "allowed_target_domains": allowed_target_domains,
             "fields": bundle.get("fields") or {},
             "answers": bundle.get("answers") or [],
             "custom_label_map": bundle.get("custom_label_map") or {},

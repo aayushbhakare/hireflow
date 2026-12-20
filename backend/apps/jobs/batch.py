@@ -2,16 +2,18 @@ from datetime import timedelta
 import logging
 from typing import Any, Callable
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Case, F, Q, When
 from django.utils import timezone
 
-from apps.portals.crypto import PortalSessionSecurityError, decrypt_session_payload
-from apps.portals.models import PortalConnection
-from apps.portals.services import _session_expired
-
-from .discovery import create_discovery_run, finalize_run_if_complete, run_source_discovery
+from .discovery import (
+    STALE_DISCOVERY_SECONDS,
+    create_discovery_run,
+    finalize_run_if_complete,
+    run_source_discovery,
+)
 from .evaluation import is_evaluation_stale, request_job_evaluation, run_job_evaluation
 from .execution import (
     run_application_execution,
@@ -27,7 +29,7 @@ from .execution_auth import (
     resolve_destination_connector_info,
     revalidate_execution_readiness_and_auth,
 )
-from .execution_connectors import resolve_submission_connection
+from .execution_connectors import check_portal_connection_health, resolve_submission_connection
 from .models import (
     ApplicationBatch,
     ApplicationBatchItem,
@@ -37,6 +39,7 @@ from .models import (
     CanonicalJob,
     DailyBatchQuota,
     DiscoveryRun,
+    DiscoverySourceResult,
     JobEvaluation,
 )
 from .preparation import run_application_preparation, safe_request_application_preparation
@@ -143,6 +146,41 @@ def record_batch_discovery_sighting(run_id: str, canonical_job: CanonicalJob, ac
             )
 
 
+def _release_reserved_quota_if_unused(
+    item: ApplicationBatchItem,
+    ex: ApplicationExecution | None,
+) -> bool:
+    """Release reserved daily quota if execution aborted pre-submit without touching Submit."""
+    if not item.daily_quota_reserved:
+        return False
+    pre_submit_stages = {"", "queued", "pre_browser", "pre_submit"}
+    submit_clicked = bool(((ex.submission_evidence or {}).get("submit_clicked")) if ex is not None else False)
+    unused = ex is None or (
+        ex.status
+        in {
+            ApplicationExecution.STATUS_FAILED,
+            ApplicationExecution.STATUS_PENDING_APPROVAL,
+            ApplicationExecution.STATUS_SKIPPED,
+            ApplicationExecution.STATUS_AWAITING_AUTHORIZATION,
+        }
+        and (ex.execution_stage or "") in pre_submit_stages
+        and not submit_clicked
+    )
+    if not unused:
+        return False
+
+    quota_date = timezone.localdate(item.created_at) if item.created_at else timezone.localdate()
+    DailyBatchQuota.objects.filter(user_id=item.user_id, quota_date=quota_date).update(
+        attempts_count=Case(
+            When(attempts_count__gt=0, then=F("attempts_count") - 1),
+            default=0,
+        ),
+        updated_at=timezone.now(),
+    )
+    item.daily_quota_reserved = False
+    return True
+
+
 def _apply_execution_to_item(item: ApplicationBatchItem, ex: ApplicationExecution) -> bool:
     """Synchronize an ApplicationBatchItem snapshot with its linked ApplicationExecution."""
     status_map = {
@@ -160,6 +198,8 @@ def _apply_execution_to_item(item: ApplicationBatchItem, ex: ApplicationExecutio
         return False
 
     dirty_fields: list[str] = []
+    if _release_reserved_quota_if_unused(item, ex):
+        dirty_fields.append("daily_quota_reserved")
     if item.execution_id != ex.id:
         item.execution = ex
         dirty_fields.append("execution")
@@ -413,37 +453,12 @@ def cleanup_expired_batches(*, user=None) -> int:
 def _check_portal_session_for_job(user, job: CanonicalJob) -> None:
     """Verify the destination's PortalConnection is not expired or errored when one governs it."""
     conn = resolve_submission_connection(user, job)
-    if conn is None:
-        return
-    if conn.status == PortalConnection.STATUS_EXPIRED:
-        raise ExecutionPreconditionError(
-            f"{conn.portal.title()} session has expired. Reconnect before submitting.",
-            code="portal_session_expired",
-        )
-    if conn.status == PortalConnection.STATUS_ERROR:
-        raise ExecutionPreconditionError(
-            conn.status_message or f"{conn.portal.title()} connection requires attention.",
-            code="portal_session_expired",
-        )
-    if conn.encrypted_session_data:
-        try:
-            payload = decrypt_session_payload(conn.encrypted_session_data)
-        except PortalSessionSecurityError as exc:
-            raise ExecutionPreconditionError(
-                "Stored portal session could not be verified. Reconnect portal.",
-                code="portal_session_expired",
-            ) from exc
-        if _session_expired(payload, conn.session_expires_at, timezone.now()):
-            PortalConnection.objects.filter(pk=conn.pk).update(
-                status=PortalConnection.STATUS_EXPIRED,
-                last_verified_at=None,
-                status_message="Portal session expired before batch submission.",
-                updated_at=timezone.now(),
-            )
-            raise ExecutionPreconditionError(
-                f"{conn.portal.title()} session has expired. Reconnect before submitting.",
-                code="portal_session_expired",
-            )
+    _payload, err_code, err_msg = check_portal_connection_health(
+        conn,
+        expire_reason="Portal session expired before batch submission.",
+    )
+    if err_code:
+        raise ExecutionPreconditionError(err_msg, code="portal_session_expired")
 
 
 def create_batch(
@@ -501,9 +516,11 @@ def create_batch(
                 details={"batch_id": str(pending_stage_2.id)},
             )
 
+        stale_discovery_cutoff = timezone.now() - timedelta(seconds=STALE_DISCOVERY_SECONDS)
         active_discovery = DiscoveryRun.objects.filter(
             user=user,
             status__in={DiscoveryRun.STATUS_PENDING, DiscoveryRun.STATUS_RUNNING},
+            updated_at__gte=stale_discovery_cutoff,
         ).first()
         if active_discovery is not None:
             raise BatchError(
@@ -824,16 +841,7 @@ def execute_batch_item(
             )
             return item, "pending_approval"
 
-        try:
-            authorize_preparation_execution(
-                prep,
-                expected_content_hash=live_hash,
-                sensitive_acknowledged=False,
-            )
-        except ExecutionPreconditionError as exc:
-            return _outcome_from_precondition(item, exc)
-
-    # Atomically claim concurrency slot, daily quota, and Phase 10 execution queue lock together.
+    # Atomically claim concurrency slot, daily quota, auto-authorization (only if allowed & slots available), and execution lock together.
     max_concurrent = max(1, int(rules.get("max_concurrent_executions") or 1))
     max_daily = max(1, int(rules.get("max_applications_per_day") or 15))
     today = timezone.localdate()
@@ -879,6 +887,16 @@ def execute_batch_item(
                 ),
                 "daily_limit_reached",
             )
+
+        if not existing_valid_auth:
+            try:
+                authorize_preparation_execution(
+                    prep,
+                    expected_content_hash=live_hash,
+                    sensitive_acknowledged=False,
+                )
+            except ExecutionPreconditionError as exc:
+                return _outcome_from_precondition(locked_item, exc)
 
         try:
             execution = start_application_execution(prep, expected_content_hash=live_hash)
@@ -939,8 +957,20 @@ def run_batch_stage_1(
                 break
             try:
                 run_source_discovery(str(sr.id), enqueue_analysis_fn=noop_analysis)
-            except Exception:
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception as exc:
                 logger.exception("Isolated source failure in batch_id=%s source=%s", batch.id, sr.source)
+                DiscoverySourceResult.objects.filter(
+                    pk=sr.id,
+                    status__in={DiscoverySourceResult.STATUS_PENDING, DiscoverySourceResult.STATUS_RUNNING},
+                ).update(
+                    status=DiscoverySourceResult.STATUS_FAILED,
+                    error_code=getattr(exc, "code", "source_error")[:64],
+                    error_message=str(exc)[:255] or "Source discovery failed during batch execution.",
+                    completed_at=timezone.now(),
+                    updated_at=timezone.now(),
+                )
 
         run = finalize_run_if_complete(str(run.id)) or DiscoveryRun.objects.get(pk=run.id)
         batch.total_listings_retrieved = run.total_retrieved
@@ -1371,7 +1401,12 @@ def build_batch_report(batch: ApplicationBatch) -> dict[str, Any]:
         requires_sensitive = False
         if prep is not None:
             try:
-                chk = revalidate_execution_readiness_and_auth(prep, require_authorization=False, verify_resume_bytes=False)
+                chk = revalidate_execution_readiness_and_auth(
+                    prep,
+                    require_authorization=False,
+                    verify_resume_bytes=False,
+                    persist_readiness=False,
+                )
                 payload_hash = chk["payload_hash"]
                 requires_sensitive = bool(chk["requires_sensitive_ack"])
             except ExecutionPreconditionError:

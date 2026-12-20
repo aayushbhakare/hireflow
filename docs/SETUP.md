@@ -122,3 +122,12 @@ playwright install chromium
 python browser_worker/verify_setup.py
 python browser_worker/tests_worker.py
 ```
+
+## 6. Production Hardening Notes
+
+When deploying with `DJANGO_SETTINGS_MODULE=config.settings.production`:
+
+- Restrict `.env` permissions locally (`chmod 600 .env`).
+- Set `DJANGO_CSRF_TRUSTED_ORIGINS` (for example `https://hireflow.example.com`) and `DJANGO_NUM_PROXIES` to the number of trusted reverse proxies in front of Django (`0` when direct so spoofed `X-Forwarded-For` headers cannot bypass rate limits).
+- Production uses `REDIS_URL` for shared DRF throttling (`django.core.cache.backends.redis.RedisCache`).
+- Configure `AI_USER_RATE_LIMIT_PER_MINUTE` and `AI_USER_DAILY_REQUEST_LIMIT` alongside the global `AI_RATE_LIMIT_PER_MINUTE` and `AI_DAILY_REQUEST_LIMIT` caps to keep per-user AI usage bounded.

@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Callable
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.db import transaction
 from django.utils import timezone
 
@@ -50,6 +51,7 @@ def _fail_safe_result(
     return execution
 
 
+@transaction.atomic
 @transaction.atomic
 def recover_execution_abort(execution_id: str, reason: str) -> str:
     """Lock-safe worker abort/timeout recovery that never overwrites newer terminal outcomes."""
@@ -296,6 +298,9 @@ def run_application_execution(
                 mode="submit",
                 runner=runner,
             )
+        except SoftTimeLimitExceeded:
+            recover_execution_abort(str(execution.pk), "Browser execution timed out (soft time limit).")
+            raise
         except Exception:
             logger.exception("Unhandled connector execution exception execution_id=%s", execution.pk)
             raw_result = {
@@ -368,6 +373,7 @@ def run_application_execution(
 
 @transaction.atomic
 def skip_application_execution(preparation: ApplicationPreparation, *, reason: str = "") -> ApplicationExecution:
+    ApplicationPreparation.objects.select_for_update().get(pk=preparation.pk)
     cleanup_expired_application_executions(user=preparation.user)
     existing = (
         ApplicationExecution.objects.select_for_update(of=("self",))

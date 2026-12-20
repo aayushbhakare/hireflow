@@ -349,9 +349,14 @@ class JobEvaluationListSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def _stale_reasons(self, obj: JobEvaluation) -> list[str]:
+        cached = getattr(obj, "_cached_stale_reasons", None)
+        if cached is not None:
+            return cached
         base_state = self.context.get("eval_base_state")
         state = compute_evaluation_input_state(obj.user, obj.canonical_job, base_state=base_state)
-        return get_stale_reasons(obj, state)
+        reasons = get_stale_reasons(obj, state)
+        obj._cached_stale_reasons = reasons
+        return reasons
 
     def get_stale_reasons(self, obj: JobEvaluation) -> list[str]:
         return self._stale_reasons(obj)

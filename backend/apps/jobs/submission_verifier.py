@@ -79,7 +79,24 @@ SECURITY_GATE_REASONS = {
 
 EMAIL_MASK_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 PHONE_MASK_RE = re.compile(r"(?:\+?\d[\d\s\-().]{7,}\d)")
-TOKEN_MASK_RE = re.compile(r"\b(?:Bearer\s+\S+|(?:sessionid|csrftoken|li_at|naukri\w*)=[^\s;]+)", re.IGNORECASE)
+TOKEN_MASK_RE = re.compile(
+    r"\b(?:Bearer\s+\S+|Basic\s+\S+|(?:sessionid|csrftoken|li_at|naukri\w*|jsessionid|connect\.sid|"
+    r"auth_token|access_token|refresh_token|id_token|session_token|token)=[^\s;&\"']+)",
+    re.IGNORECASE,
+)
+SENSITIVE_QUERY_KEYS = {
+    "token",
+    "code",
+    "auth",
+    "session",
+    "sessionid",
+    "sig",
+    "signature",
+    "key",
+    "secret",
+    "password",
+    "email",
+}
 
 
 def sanitize_evidence_text(raw_text: str, *, max_len: int = 400) -> str:
@@ -88,6 +105,29 @@ def sanitize_evidence_text(raw_text: str, *, max_len: int = 400) -> str:
     cleaned = TOKEN_MASK_RE.sub("[redacted-token]", cleaned)
     cleaned = PHONE_MASK_RE.sub("[redacted-phone]", cleaned)
     return cleaned[:max_len]
+
+
+def sanitize_evidence_url(raw_url: str, *, max_len: int = 500) -> str:
+    raw = " ".join(str(raw_url or "").split())
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname or ""
+        netloc = f"[{host}]" if ":" in host else host
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+        redacted_qs: list[tuple[str, str]] = []
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            if any(tok in k.lower() for tok in SENSITIVE_QUERY_KEYS):
+                redacted_qs.append((k, "[redacted]"))
+            else:
+                redacted_qs.append((k, sanitize_evidence_text(v, max_len=200)))
+        path = EMAIL_MASK_RE.sub("[redacted-email]", parsed.path)
+        query = urllib.parse.urlencode(redacted_qs)
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, ""))[:max_len]
+    except ValueError:
+        return sanitize_evidence_text(raw, max_len=max_len)
 
 
 def extract_confirmation_reference(text: str) -> str:
@@ -134,8 +174,8 @@ def verify_submission_outcome(
     conn_key = (connector or str(raw_result.get("connector") or "")).strip().lower()
     submit_clicked = bool(raw_result.get("submit_clicked", False))
     exec_stage = str(raw_result.get("execution_stage") or ("post_submit" if submit_clicked else "pre_submit")).strip().lower()
-    initial_url = str(raw_result.get("initial_url") or "")[:500]
-    final_url = str(raw_result.get("final_url") or "")[:500]
+    initial_url = sanitize_evidence_url(str(raw_result.get("initial_url") or ""), max_len=500)
+    final_url = sanitize_evidence_url(str(raw_result.get("final_url") or ""), max_len=500)
     raw_http = raw_result.get("http_status")
     try:
         http_status = int(raw_http) if raw_http is not None else None
@@ -199,11 +239,11 @@ def verify_submission_outcome(
 
     detected_errors = list(dict.fromkeys(validation_errors + closed_errors + server_errors))
 
-    conf_ref = str(raw_result.get("confirmation_reference") or "").strip()[:120]
+    conf_ref = sanitize_evidence_text(str(raw_result.get("confirmation_reference") or "").strip(), max_len=120)
     if conf_ref and conf_ref.upper() in REF_STOPWORDS:
         conf_ref = ""
     if not conf_ref:
-        conf_ref = extract_confirmation_reference(raw_snippet)
+        conf_ref = sanitize_evidence_text(extract_confirmation_reference(raw_snippet), max_len=120)
     if conf_ref and f"ref:{conf_ref}" not in matched_signals:
         matched_signals.append(f"ref:{conf_ref}")
 

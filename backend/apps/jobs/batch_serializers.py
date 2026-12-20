@@ -61,14 +61,22 @@ class BatchAutomationRuleSerializer(serializers.ModelSerializer):
             "updated_at",
         )
         read_only_fields = ("last_batch_at", "next_batch_at", "updated_at")
+        extra_kwargs = {
+            "min_suitability_score": {"min_value": 0.0, "max_value": 100.0},
+            "max_applications_per_batch": {"min_value": 1, "max_value": 100},
+            "max_applications_per_day": {"min_value": 1, "max_value": 200},
+            "max_concurrent_executions": {"min_value": 1, "max_value": 5},
+            "schedule_interval_minutes": {
+                "min_value": BatchAutomationRule.MIN_INTERVAL_MINUTES,
+                "max_value": BatchAutomationRule.MAX_INTERVAL_MINUTES,
+            },
+        }
 
     def validate(self, attrs):
         reject_forbidden_secret_keys(self.initial_data if isinstance(self.initial_data, dict) else {})
         return attrs
 
     def validate_min_suitability_score(self, value: float) -> float:
-        if value < 0.0 or value > 100.0:
-            raise serializers.ValidationError("Minimum suitability score must be between 0 and 100.")
         return round(float(value), 2)
 
     def validate_allowed_priorities(self, value) -> list[str]:
@@ -84,29 +92,6 @@ class BatchAutomationRuleSerializer(serializers.ModelSerializer):
             allowed=BatchAutomationRule.SUPPORTED_DESTINATION_VALUES,
             field_name="allowed_destinations",
         )
-
-    def validate_max_applications_per_batch(self, value: int) -> int:
-        if value < 1 or value > 100:
-            raise serializers.ValidationError("max_applications_per_batch must be between 1 and 100.")
-        return value
-
-    def validate_max_applications_per_day(self, value: int) -> int:
-        if value < 1 or value > 200:
-            raise serializers.ValidationError("max_applications_per_day must be between 1 and 200.")
-        return value
-
-    def validate_max_concurrent_executions(self, value: int) -> int:
-        if value < 1 or value > 5:
-            raise serializers.ValidationError("max_concurrent_executions must be between 1 and 5.")
-        return value
-
-    def validate_schedule_interval_minutes(self, value: int) -> int:
-        if value < BatchAutomationRule.MIN_INTERVAL_MINUTES or value > BatchAutomationRule.MAX_INTERVAL_MINUTES:
-            raise serializers.ValidationError(
-                f"schedule_interval_minutes must be between {BatchAutomationRule.MIN_INTERVAL_MINUTES} "
-                f"and {BatchAutomationRule.MAX_INTERVAL_MINUTES}."
-            )
-        return value
 
     def validate_enabled_sources(self, value) -> list[str]:
         return _clean_unique_list(

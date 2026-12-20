@@ -6,8 +6,8 @@
   const params = new URLSearchParams(window.location.search);
 
   function safeNextUrl() {
-    const next = params.get("next") || "";
-    if (next.startsWith("/") && !next.startsWith("//")) return next;
+    const next = (params.get("next") || "").trim();
+    if (next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\")) return next;
     return "/";
   }
 

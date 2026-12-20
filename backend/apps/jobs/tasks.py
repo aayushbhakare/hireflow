@@ -6,6 +6,9 @@ from celery.exceptions import SoftTimeLimitExceeded
 from django.db import OperationalError, transaction
 from django.db.models import Q
 from django.utils import timezone
+from kombu.exceptions import OperationalError as KombuOperationalError
+
+_RETRY_DISPATCH_ERRORS = (KombuOperationalError, ConnectionError, OSError)
 
 from apps.ai.types import AIServiceError, safe_ai_error_message
 
@@ -54,7 +57,8 @@ def _mark_job_analysis_failed(analysis_id: str, reason: str) -> None:
     bind=True,
     max_retries=1,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=45,
     time_limit=60,
 )
@@ -98,7 +102,10 @@ def analyze_job_description_task(self, analysis_id: str, force: bool = False) ->
                 status=JobDescriptionAnalysis.STATUS_PENDING,
                 updated_at=timezone.now(),
             )
-            raise self.retry(exc=exc)
+            try:
+                raise self.retry(exc=exc)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for analysis_id=%s", analysis_id)
         _mark_job_analysis_failed(analysis_id, "Database error while analyzing job description.")
         return "failed"
     except Exception:
@@ -172,7 +179,8 @@ def _mark_source_failed(source_result_id: str, code: str, message: str) -> None:
     bind=True,
     max_retries=2,
     default_retry_delay=15,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=45,
     time_limit=60,
 )
@@ -187,7 +195,10 @@ def run_source_discovery_task(self, source_result_id: str) -> str:
                 error_message=str(exc)[:255],
                 updated_at=timezone.now(),
             )
-            raise self.retry(exc=exc)
+            try:
+                raise self.retry(exc=exc)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for source_result_id=%s", source_result_id)
         _mark_source_failed(source_result_id, exc.code, str(exc))
         return "failed"
     except SoftTimeLimitExceeded:
@@ -254,7 +265,8 @@ def _mark_job_evaluation_failed(evaluation_id: str, reason: str) -> None:
     bind=True,
     max_retries=1,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=45,
     time_limit=60,
 )
@@ -290,7 +302,10 @@ def evaluate_job_task(self, evaluation_id: str, force: bool = False) -> str:
                 status=JobEvaluation.STATUS_PENDING,
                 updated_at=timezone.now(),
             )
-            raise self.retry(exc=exc)
+            try:
+                raise self.retry(exc=exc)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for evaluation_id=%s", evaluation_id)
         _mark_job_evaluation_failed(evaluation_id, "Database error while evaluating job.")
         return "failed"
     except Exception:
@@ -327,7 +342,8 @@ def _mark_recommendation_failed(rec_id: str, reason: str) -> None:
     bind=True,
     max_retries=1,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=45,
     time_limit=60,
 )
@@ -361,7 +377,10 @@ def recommend_resume_task(self, rec_id: str, force: bool = False) -> str:
                 status=ResumeRecommendation.STATUS_PENDING,
                 updated_at=timezone.now(),
             )
-            raise self.retry(exc=exc)
+            try:
+                raise self.retry(exc=exc)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for rec_id=%s", rec_id)
         _mark_recommendation_failed(rec_id, "Database error while recommending resume.")
         return "failed"
     except Exception:
@@ -398,7 +417,8 @@ def _mark_tailored_failed(tailored_id: str, reason: str) -> None:
     bind=True,
     max_retries=1,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=45,
     time_limit=60,
 )
@@ -435,7 +455,10 @@ def tailor_resume_task(self, tailored_id: str, use_ai: bool = True) -> str:
                 status=TailoredResume.STATUS_PENDING,
                 updated_at=timezone.now(),
             )
-            raise self.retry(exc=exc)
+            try:
+                raise self.retry(exc=exc)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for tailored_id=%s", tailored_id)
         _mark_tailored_failed(tailored_id, "Database error while tailoring resume.")
         return "failed"
     except Exception:
@@ -472,7 +495,8 @@ def _mark_preparation_failed(prep_id: str, reason: str) -> None:
     bind=True,
     max_retries=1,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=60,
     time_limit=75,
 )
@@ -510,7 +534,14 @@ def prepare_application_task(self, prep_id: str, force: bool = False, use_ai_ans
         return "failed"
     except OperationalError as exc:
         if self.request.retries < self.max_retries:
-            raise self.retry(exc=exc)
+            ApplicationPreparation.objects.filter(pk=prep_id).update(
+                status=ApplicationPreparation.STATUS_NOT_STARTED,
+                updated_at=timezone.now(),
+            )
+            try:
+                raise self.retry(exc=exc)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for prep_id=%s", prep_id)
         _mark_preparation_failed(prep_id, "Database error while preparing application.")
         return "failed"
     except Exception:
@@ -544,7 +575,8 @@ def enqueue_application_preparation(
     bind=True,
     max_retries=1,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=45,
     time_limit=60,
 )
@@ -578,7 +610,10 @@ def regenerate_answer_task(self, answer_id: str, use_ai: bool = True) -> str:
         return "failed"
     except OperationalError as exc:
         if self.request.retries < self.max_retries:
-            raise self.retry(exc=exc)
+            try:
+                raise self.retry(exc=exc)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for answer_id=%s", answer_id)
         ApplicationAnswer.objects.filter(pk=answer_id).update(status=ApplicationAnswer.STATUS_FAILED)
         return "failed"
     except Exception:
@@ -652,8 +687,19 @@ def cleanup_expired_executions_task() -> int:
 
 def _fail_safe_batch_abort(batch_id: str, reason: str) -> str:
     from .batch import _finalize_batch_status_if_idle, recover_stale_batches
+    from .execution import recover_execution_abort
     from .execution_auth import recover_stale_application_executions
-    from .models import ApplicationBatch, ApplicationBatchItem
+    from .models import ApplicationBatch, ApplicationBatchItem, ApplicationExecution
+
+    active_exec_ids = list(
+        ApplicationBatchItem.objects.filter(
+            batch_id=batch_id,
+            execution_id__isnull=False,
+            execution__status__in={ApplicationExecution.STATUS_QUEUED, ApplicationExecution.STATUS_EXECUTING},
+        ).values_list("execution_id", flat=True)
+    )
+    for exec_id in active_exec_ids:
+        recover_execution_abort(str(exec_id), reason)
 
     recover_stale_application_executions()
     recover_stale_batches()
@@ -757,20 +803,25 @@ def execute_batch_item_task(
             require_explicit_reauth_after_invalidation=True,
         )
     except SoftTimeLimitExceeded:
-        if item.execution_id:
-            recover_execution_abort(str(item.execution_id), "Batch item worker timed out.")
+        fresh_item = ApplicationBatchItem.objects.filter(pk=item_id, batch_id=batch_id).first()
+        if fresh_item and fresh_item.execution_id:
+            recover_execution_abort(str(fresh_item.execution_id), "Batch item worker timed out.")
         _finalize_batch_status_if_idle(batch)
         return "aborted"
     except Exception:
         logger.exception("Unexpected error in execute_batch_item_task batch_id=%s item_id=%s", batch_id, item_id)
-        if item.execution_id:
-            recover_execution_abort(str(item.execution_id), "Unexpected worker crash in batch item.")
+        fresh_item = ApplicationBatchItem.objects.filter(pk=item_id, batch_id=batch_id).first()
+        if fresh_item and fresh_item.execution_id:
+            recover_execution_abort(str(fresh_item.execution_id), "Unexpected worker crash in batch item.")
         _finalize_batch_status_if_idle(batch)
         return "failed"
 
     if outcome == "concurrency_limit_reached":
         if self.request.retries < self.max_retries:
-            raise self.retry(countdown=3)
+            try:
+                raise self.retry(countdown=3)
+            except _RETRY_DISPATCH_ERRORS:
+                logger.exception("Retry dispatch failed for batch_id=%s item_id=%s", batch_id, item_id)
         _set_item_outcome(
             updated_item,
             state=ApplicationBatchItem.STATE_SKIPPED,

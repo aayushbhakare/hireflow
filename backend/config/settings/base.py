@@ -101,10 +101,18 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
+    "NUM_PROXIES": int(os.environ.get("DJANGO_NUM_PROXIES") or "0"),
     "DEFAULT_THROTTLE_RATES": {
         "login": "10/minute",
+        "register": "10/minute",
+        "otp_request": "10/minute",
+        "otp_verify": "20/minute",
     },
 }
+
+DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.environ.get("DJANGO_DATA_UPLOAD_MAX_MEMORY_SIZE") or str(2 * 1024 * 1024))
+SECURE_REFERRER_POLICY = "same-origin"
+X_FRAME_OPTIONS = "DENY"
 
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "Asia/Kolkata"
@@ -133,6 +141,8 @@ AI_REQUEST_TIMEOUT_SECONDS = int(os.environ.get("AI_REQUEST_TIMEOUT_SECONDS") or
 AI_MAX_RETRIES = int(os.environ.get("AI_MAX_RETRIES") or "2")
 AI_RATE_LIMIT_PER_MINUTE = int(os.environ.get("AI_RATE_LIMIT_PER_MINUTE") or "20")
 AI_DAILY_REQUEST_LIMIT = int(os.environ.get("AI_DAILY_REQUEST_LIMIT") or "200")
+AI_USER_RATE_LIMIT_PER_MINUTE = int(os.environ.get("AI_USER_RATE_LIMIT_PER_MINUTE") or "10")
+AI_USER_DAILY_REQUEST_LIMIT = int(os.environ.get("AI_USER_DAILY_REQUEST_LIMIT") or "100")
 AI_CACHE_TTL_SECONDS = int(os.environ.get("AI_CACHE_TTL_SECONDS") or "3600")
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

@@ -21,7 +21,8 @@ STALE_TASK_SECONDS = 120
     bind=True,
     max_retries=2,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=30,
     time_limit=45,
 )
@@ -132,7 +133,8 @@ def _mark_analysis_failed(intelligence_id: str, reason: str) -> None:
     bind=True,
     max_retries=1,
     default_retry_delay=5,
-    acks_late=True,
+    acks_late=False,
+    reject_on_worker_lost=False,
     soft_time_limit=45,
     time_limit=60,
 )

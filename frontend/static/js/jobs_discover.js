@@ -1,7 +1,7 @@
 "use strict";
 
 (function () {
-  const { apiFetch, showBanner, clearBanner, el, openCustomModal, initSession } = window.HireFlow;
+  const { apiFetch, showBanner, clearBanner, el, safeExternalUrl: safeHttpsUrl, openCustomModal, initSession } = window.HireFlow;
 
   const state = {
     connectors: [],
@@ -29,10 +29,6 @@
   const prevBtn = document.getElementById("jobs-prev-btn");
   const nextBtn = document.getElementById("jobs-next-btn");
   const pageLabel = document.getElementById("jobs-page-label");
-
-  function safeHttpsUrl(url) {
-    return typeof url === "string" && url.startsWith("https://") ? url : null;
-  }
 
   function formatDate(iso) {
     return iso ? new Date(iso).toLocaleString() : "Unknown";

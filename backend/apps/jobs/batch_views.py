@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -168,6 +169,7 @@ class BatchCurrentCreateView(APIView):
             return _batch_error_response(exc)
 
         enqueue_batch_pipeline(str(batch.id))
+        batch.refresh_from_db()
         return Response(_batch_payload(batch), status=status.HTTP_202_ACCEPTED)
 
 
@@ -192,21 +194,26 @@ class BatchDetailView(APIView):
 
     def delete(self, request, batch_id):
         recover_stale_batches(user=request.user)
-        batch = get_object_or_404(ApplicationBatch, pk=batch_id, user=request.user)
-        if batch.status in ApplicationBatch.ACTIVE_STATUSES:
-            return Response(
-                {"detail": "Cannot clear an active batch while it is running. Cancel first.", "code": "batch_active"},
-                status=status.HTTP_409_CONFLICT,
+        with transaction.atomic():
+            batch = get_object_or_404(
+                ApplicationBatch.objects.select_for_update(of=("self",)),
+                pk=batch_id,
+                user=request.user,
             )
-        if _batch_has_protected_state(batch):
-            return Response(
-                {
-                    "detail": "Cannot delete temporary batch while queued, executing, or unresolved uncertain submissions exist.",
-                    "code": "protected_batch_state",
-                },
-                status=status.HTTP_409_CONFLICT,
-            )
-        batch.delete()
+            if batch.status in ApplicationBatch.ACTIVE_STATUSES:
+                return Response(
+                    {"detail": "Cannot clear an active batch while it is running. Cancel first.", "code": "batch_active"},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if _batch_has_protected_state(batch):
+                return Response(
+                    {
+                        "detail": "Cannot delete temporary batch while queued, executing, or unresolved uncertain submissions exist.",
+                        "code": "protected_batch_state",
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            batch.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

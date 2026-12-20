@@ -2,6 +2,7 @@ from datetime import timedelta
 import logging
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
@@ -292,6 +293,8 @@ def _attach_jd_analysis_if_enabled(job: CanonicalJob, user, *, run_ai: bool, enq
         )
     except JobDescriptionInputError:
         return
+    except SoftTimeLimitExceeded:
+        raise
     except Exception:
         logger.warning("Failed attaching JD analysis to canonical_job=%s", job.id)
         return

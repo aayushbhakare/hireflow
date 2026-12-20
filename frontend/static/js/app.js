@@ -279,11 +279,25 @@
     }
   }
 
+  function safeExternalUrl(url) {
+    if (typeof url !== "string") return null;
+    const cleaned = url.trim();
+    if (!cleaned || /[\x00-\x1f\x7f]/.test(cleaned)) return null;
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
+      return parsed.toString();
+    } catch (_err) {
+      return null;
+    }
+  }
+
   window.HireFlow = {
     apiFetch,
     showBanner,
     clearBanner,
     el,
+    safeExternalUrl,
     openCustomModal,
     closeModal,
     confirmModal,

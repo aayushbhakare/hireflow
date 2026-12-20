@@ -1,5 +1,6 @@
 from datetime import timedelta
 import logging
+import re
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
@@ -13,7 +14,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .intelligence import MIN_RESUME_ANALYSIS_CHARS
-from .models import Resume, ResumeIntelligence
+from .models import Resume, ResumeExtraction, ResumeIntelligence
 from .profile_sync import confirm_resume_to_profile
 from .serializers import (
     ResumeAnalysisStartSerializer,
@@ -90,6 +91,7 @@ class ResumeListCreateView(APIView):
                     is_preferred=data["is_preferred"],
                 )
                 enqueue_resume_processing(str(resume.id))
+            resume.refresh_from_db()
         except Exception:
             try:
                 storage.delete(storage_key)
@@ -148,7 +150,7 @@ class ResumeDownloadView(APIView):
 
         content_type = next(iter(ALLOWED_MIME_TYPES[resume.file_format]))
         response = HttpResponse(content, content_type=content_type)
-        safe_download_name = resume.original_filename.replace('"', "")
+        safe_download_name = re.sub(r'[\r\n"]', "", resume.original_filename or "").strip() or "resume"
         response["Content-Disposition"] = f'attachment; filename="{safe_download_name}"'
         response["X-Content-Type-Options"] = "nosniff"
         response["Cache-Control"] = "private, no-store"
@@ -163,23 +165,28 @@ class ResumeExtractionView(APIView):
         return Response(ResumeExtractionSerializer(extraction).data)
 
     def patch(self, request, resume_id):
-        extraction = _get_user_extraction(request.user, resume_id)
-
         serializer = ResumeExtractionUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        merged = dict(extraction.reviewed_data or {})
-        for key, val in serializer.validated_data["reviewed_data"].items():
-            if key == "personal":
-                existing_personal = dict(merged.get("personal") or {})
-                existing_personal.update(val)
-                merged["personal"] = existing_personal
-            else:
-                merged[key] = val
+        with transaction.atomic():
+            extraction = get_object_or_404(
+                ResumeExtraction.objects.select_for_update(of=("self",)).select_related("resume"),
+                resume_id=resume_id,
+                resume__user=request.user,
+            )
+            merged = dict(extraction.reviewed_data or {})
+            for key, val in serializer.validated_data["reviewed_data"].items():
+                if key == "personal":
+                    existing_personal = dict(merged.get("personal") or {})
+                    existing_personal.update(val)
+                    merged["personal"] = existing_personal
+                else:
+                    merged[key] = val
 
-        extraction.reviewed_data = merged
-        extraction.is_user_reviewed = True
-        extraction.save(update_fields=["reviewed_data", "is_user_reviewed", "updated_at"])
+            extraction.reviewed_data = merged
+            extraction.is_user_reviewed = True
+            extraction.save(update_fields=["reviewed_data", "is_user_reviewed", "updated_at"])
+
         return Response(ResumeExtractionSerializer(extraction).data)
 
 
@@ -219,6 +226,7 @@ class ResumeRetryView(APIView):
             resume.processing_error = ""
             resume.save(update_fields=["processing_status", "processing_error", "updated_at"])
             enqueue_resume_processing(str(resume.id))
+        resume.refresh_from_db()
 
         return Response(ResumeListSerializer(resume).data, status=status.HTTP_202_ACCEPTED)
 
@@ -304,5 +312,6 @@ class ResumeAnalysisView(APIView):
                 force_run = False
 
             enqueue_resume_analysis(str(intelligence.id), force=force_run)
+        intelligence.refresh_from_db()
 
         return Response(ResumeIntelligenceSerializer(intelligence).data, status=status.HTTP_202_ACCEPTED)

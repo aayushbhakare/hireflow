@@ -12,8 +12,8 @@ import unittest
 from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from handlers import execute_connector_flow  # noqa: E402
-from runner import _is_public_https_url, run_payload  # noqa: E402
+from handlers import _is_allowed_page_url, execute_connector_flow  # noqa: E402
+from runner import _domain_matches, _is_public_https_url, _safe_route_data_url, run_payload  # noqa: E402
 
 
 BASE_BUNDLE = {
@@ -243,6 +243,26 @@ class BrowserWorkerPlaywrightTests(unittest.TestCase):
         finally:
             if os.path.exists(resume_path):
                 os.unlink(resume_path)
+
+    def test_non_canonical_ip_blocks_cookie_path_normalization_and_origin_check(self):
+        for bad_url in (
+            "https://0x7f000001/apply",
+            "https://2130706433/apply",
+            "https://[::ffff:127.0.0.1]/apply",
+            "https://[::ffff:169.254.169.254]/latest",
+        ):
+            self.assertFalse(_is_public_https_url(bad_url), bad_url)
+
+        self.assertTrue(_domain_matches(".greenhouse.io", ["greenhouse.io"]))
+        self.assertFalse(_domain_matches(".evil.com", ["greenhouse.io"]))
+
+        self.assertTrue(_safe_route_data_url("about:blank"))
+        self.assertTrue(_safe_route_data_url("data:image/png;base64,AAA="))
+        self.assertFalse(_safe_route_data_url("data:text/html,<script>alert(1)</script>"))
+
+        payload = {"target_url": "https://boards.greenhouse.io/acme/jobs/1", "allowed_target_domains": ["greenhouse.io"]}
+        self.assertTrue(_is_allowed_page_url("https://boards.greenhouse.io/acme/jobs/1", payload))
+        self.assertFalse(_is_allowed_page_url("https://evil.example/phish", payload))
 
 
 if __name__ == "__main__":

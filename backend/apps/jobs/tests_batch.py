@@ -1296,7 +1296,7 @@ class Phase11ScheduledStage1AuthTests(APITestCase):
         r3 = _make_raw_job("remotive", "cap-3", "Senior Backend Engineer", company="CapThree")
         j1 = _seed_ready_discovered_job(self.user, r1, resume=self.resume, storage_root=self.tmp_dir.name)
         j2 = _seed_ready_discovered_job(self.user, r2, resume=self.resume, storage_root=self.tmp_dir.name)
-        _seed_ready_discovered_job(self.user, r3, resume=self.resume, storage_root=self.tmp_dir.name)
+        j3 = _seed_ready_discovered_job(self.user, r3, resume=self.resume, storage_root=self.tmp_dir.name)
 
         # Consume 1 daily slot beforehand AND simulate 1 active slot blocking j2 initially
         DailyBatchQuota.objects.create(user=self.user, quota_date=timezone.localdate(), attempts_count=1)
@@ -1330,4 +1330,4 @@ class Phase11ScheduledStage1AuthTests(APITestCase):
         self.assertEqual(report["remaining_eligible_count"], 2)
         self.assertEqual(get_daily_quota_status(self.user)["used_today"], 2)
         self.assertEqual(get_daily_quota_status(self.user)["remaining_today"], 0)
-        self.assertTrue(ApplicationExecution.objects.filter(canonical_job__in=[j1, j2]).exists())
+        self.assertEqual(ApplicationExecution.objects.filter(canonical_job__in=[j1, j2, j3]).count(), 1)

@@ -1092,3 +1092,66 @@ class ResumeIntelligenceTests(APITestCase):
         self.assertEqual(profile.city, "Mumbai")
 
 
+class Phase12ResumeHardeningTests(APITestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            email="p12.resume@example.com",
+            password="StrongPassword!1",
+            is_email_verified=True,
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_reviewed_data_validation_year0_date_and_expanded_pii_redaction(self):
+        from .parser import _parse_single_date
+
+        self.assertIsNone(_parse_single_date("0000-01"))
+        self.assertIsNone(_parse_single_date("99999-12"))
+
+        profile = CandidateProfile.objects.create(
+            user=self.user,
+            full_name="Aayush Bhakare",
+            contact_email="p12.profile.email@example.com",
+            phone="+919876543210",
+            city="Mumbai",
+        )
+        redacted = redact_resume_pii(
+            "Aayush Bhakare\np12.resume@example.com\np12.profile.email@example.com\n"
+            "City: Mumbai Phone: +919876543210\nBuilt Python Django REST APIs.",
+            user=self.user,
+            profile=profile,
+        )
+        self.assertNotIn("Aayush", redacted)
+        self.assertNotIn("Bhakare", redacted)
+        self.assertNotIn("p12.resume@example.com", redacted)
+        self.assertNotIn("p12.profile.email@example.com", redacted)
+        self.assertNotIn("9876543210", redacted)
+        self.assertIn("Python Django REST APIs", redacted)
+
+        resume = Resume.objects.create(
+            user=self.user,
+            title="Test Resume",
+            original_filename="test.pdf",
+            file_format="pdf",
+            file_size=128,
+            storage_backend="local",
+            storage_key="users/test/test.pdf",
+            processing_status=Resume.STATUS_COMPLETED,
+        )
+        ResumeExtraction.objects.create(resume=resume, extracted_data={}, reviewed_data={})
+
+        # Non-dict / oversized / invalid nested reviewed_data payloads fail 400 cleanly
+        bad_patch = self.client.patch(
+            reverse("resume-extraction", args=[resume.id]),
+            {"reviewed_data": {"personal": ["not-a-dict"], "skills": "not-a-list"}},
+            format="json",
+        )
+        self.assertEqual(bad_patch.status_code, status.HTTP_400_BAD_REQUEST)
+
+        bad_section = self.client.patch(
+            reverse("resume-extraction", args=[resume.id]),
+            {"reviewed_data": {"experience": [{"company": 123}], "unknown_key": "x"}},
+            format="json",
+        )
+        self.assertEqual(bad_section.status_code, status.HTTP_400_BAD_REQUEST)
+
+

@@ -1,34 +1,22 @@
 from datetime import datetime, timezone as dt_timezone
+import math
 
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from config.security import FORBIDDEN_SECRET_KEYS, host_matches_domain, reject_forbidden_keys
+
 from .catalog import PORTAL_MAP
 from .crypto import PortalSessionSecurityError, decrypt_session_payload, encrypt_session_payload
 from .models import PortalConnection
 
-FORBIDDEN_SECRET_KEYS = {"password", "passwd", "secret", "pin", "security_answer"}
-
 
 def reject_forbidden_secret_keys(data) -> None:
-    if isinstance(data, dict):
-        for key, value in data.items():
-            if str(key).strip().lower() in FORBIDDEN_SECRET_KEYS:
-                raise ValidationError({"detail": "Portal passwords and raw credentials cannot be stored."})
-            reject_forbidden_secret_keys(value)
-    elif isinstance(data, list):
-        for item in data:
-            reject_forbidden_secret_keys(item)
+    def _raise_validation(_key):
+        return ValidationError({"detail": "Portal passwords and raw credentials cannot be stored."})
 
-
-def _domain_matches(cookie_domain: str, allowed_domains: tuple[str, ...]) -> bool:
-    if not allowed_domains:
-        return True
-    cleaned = cookie_domain.strip().lstrip(".").lower()
-    if not cleaned:
-        return False
-    return any(cleaned == d or cleaned.endswith(f".{d}") for d in allowed_domains)
+    reject_forbidden_keys(data, keys=FORBIDDEN_SECRET_KEYS, error_factory=_raise_validation)
 
 
 def validate_session_bundle(portal_key: str, payload: dict) -> datetime | None:
@@ -43,7 +31,6 @@ def validate_session_bundle(portal_key: str, payload: dict) -> datetime | None:
         raise ValidationError({"cookies": "Session cookie count exceeds supported limit."})
 
     allowed_domains = PORTAL_MAP[portal_key]["allowed_domains"]
-    domain_matched = not allowed_domains
     earliest_expiry: datetime | None = None
 
     for cookie in cookies:
@@ -56,17 +43,24 @@ def validate_session_bundle(portal_key: str, payload: dict) -> datetime | None:
             raise ValidationError({"cookies": "Each cookie requires 'name', 'value', and 'domain'."})
         if any(ch in f"{name}{value}{domain}" for ch in ("\r", "\n", "\x00")):
             raise ValidationError({"cookies": "Cookie fields contain invalid control characters."})
-        if _domain_matches(domain, allowed_domains):
-            domain_matched = True
+        if allowed_domains and not host_matches_domain(domain, allowed_domains):
+            raise ValidationError(
+                {"cookies": f"All session cookies must belong to {PORTAL_MAP[portal_key]['name']} domains."}
+            )
 
         expires = cookie.get("expires")
-        if expires is not None and not isinstance(expires, bool) and isinstance(expires, (int, float)) and expires > 0:
-            exp_dt = datetime.fromtimestamp(float(expires), tz=dt_timezone.utc)
-            if earliest_expiry is None or exp_dt < earliest_expiry:
-                earliest_expiry = exp_dt
-
-    if not domain_matched:
-        raise ValidationError({"cookies": f"Session cookies do not match the {PORTAL_MAP[portal_key]['name']} domain."})
+        if expires is not None:
+            if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+                raise ValidationError({"cookies": "Cookie expiration timestamp must be a finite number."})
+            if not math.isfinite(float(expires)):
+                raise ValidationError({"cookies": "Cookie expiration timestamp must be a finite number."})
+            if expires > 0:
+                try:
+                    exp_dt = datetime.fromtimestamp(float(expires), tz=dt_timezone.utc)
+                except (ValueError, OverflowError, OSError) as exc:
+                    raise ValidationError({"cookies": "Cookie expiration timestamp is out of supported range."}) from exc
+                if earliest_expiry is None or exp_dt < earliest_expiry:
+                    earliest_expiry = exp_dt
 
     origins = payload.get("origins", [])
     if not isinstance(origins, list):

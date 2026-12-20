@@ -1,7 +1,7 @@
 "use strict";
 
 (function () {
-  const { apiFetch, showBanner, clearBanner, el, openCustomModal, initSession } = window.HireFlow;
+  const { apiFetch, showBanner, clearBanner, el, safeExternalUrl, openCustomModal, initSession } = window.HireFlow;
 
   const workspace = document.getElementById("prepare-workspace");
   const authGate = document.getElementById("auth-gate");
@@ -859,15 +859,15 @@
       ]),
       el("div", { className: "meta-kv-item" }, [
         el("span", { className: "meta-kv-label", textContent: "Target URL" }),
-        ex.target_url
+        safeExternalUrl(ex.target_url)
           ? el("a", {
               className: "meta-kv-value",
-              href: ex.target_url,
+              href: safeExternalUrl(ex.target_url),
               target: "_blank",
               rel: "noopener noreferrer",
               textContent: ex.target_url,
             })
-          : el("span", { className: "meta-kv-value", textContent: "Missing destination URL" }),
+          : el("span", { className: "meta-kv-value", textContent: ex.target_url ? "Invalid or non-HTTPS URL" : "Missing destination URL" }),
       ]),
     ]);
     container.appendChild(metaGrid);
