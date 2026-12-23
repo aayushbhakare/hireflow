@@ -33,8 +33,11 @@ export default function AppShell({ children }) {
   const initials = (user?.email || 'HF').slice(0, 2).toUpperCase();
 
   async function handleLogout() {
+    // Navigate to the public landing page before clearing user state so
+    // ProtectedRoute never flashes /login during sign-out.
+    navigate('/landing', { replace: true });
     await logout();
-    navigate('/login');
+    navigate('/', { replace: true });
   }
 
   return (
